@@ -148,10 +148,11 @@ with the typed attachment API.
 
 ## Licensing note
 
-The core is MIT. `SunnyQuests` is **PolyForm-Shield-1.0.0**, unpublished, and a
-`.smod` refuses path dependencies. It is therefore used here as a dev-only test
-oracle (`core/src/graph.rs`), not linked into the package. `mod_api` stays free
-of quest-specific types, per the outcome recorded on
+The core is MIT. `SunnyQuests` is **PolyForm-Shield-1.0.0** and published only as
+source on GitHub. A `.smod` refuses path dependencies, so it is used here as a
+dev-only test oracle (`core/src/graph.rs`), pinned by revision in
+`core/Cargo.toml`, not linked into the package. `mod_api` stays free of
+quest-specific types, per the outcome recorded on
 [sunrise-org/sunrise#7171](https://github.com/sunrise-org/sunrise/issues/7171).
 
 ## What is and is not done

@@ -13,7 +13,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 [dev-dependencies]
 serde_json = "1"
-sunnyquests = { path = "../../sunnyquests" }
+sunnyquests = { git = "https://github.com/darkliro/sunnyquests", rev = "5ab36c53a9021011956fbb496e48ba18a91d6cae" }
 
 [features]
 # Kept for downstream crates that want the fake host explicitly.

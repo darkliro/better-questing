@@ -87,6 +87,7 @@ dependencies = [
 [[package]]
 name = "sunnyquests"
 version = "0.1.0"
+source = "git+https://github.com/darkliro/sunnyquests?rev=5ab36c53a9021011956fbb496e48ba18a91d6cae#5ab36c53a9021011956fbb496e48ba18a91d6cae"
 dependencies = [
  "serde",
 ]
