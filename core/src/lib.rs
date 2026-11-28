@@ -5,13 +5,13 @@
 //!
 //! - [`id`]: validated quest, chapter, player and resource ids;
 //! - [`model`]: chapters, quests, tasks, rewards, and whole-book validation;
-//! - [`import`]: a reader for GTNH's `DefaultQuests.json`;
+//! - [`import`]: a reader and writer for GTNH's `DefaultQuests.json`;
 //! - [`engine`]: the per-player state machine and atomic reward claims;
 //! - [`party`]: parties and shared completion;
-//! - [`storage`]: versioned, tolerant saved state;
+//! - [`storage`]: versioned, tolerant, atomically written saved state;
 //! - [`net`]: the client/server wire contract;
 //! - [`commands`]: `/bq_user` and `/bq_admin` parsing;
-//! - [`ui`]: the book's view model, camera and hit-testing.
+//! - [`ui`]: the UI-ready view models, viewport and intent machine.
 //!
 //! The dependency graph is not re-implemented here: [`model::QuestBook`] is
 //! built on [`graph`], a small MIT validator; `SunnyQuests` is the reference
@@ -32,16 +32,29 @@ pub mod storage;
 pub mod ui;
 
 pub use engine::{
-    ClaimHost, ClaimOutcome, Engine, EngineError, Position, Progress, QuestEvent, QuestStatus,
+    ClaimHost, ClaimOutcome, Engine, EngineError, Position, Progress, QuestEvent, QuestProgress,
+    QuestStatus, TaskProgress, substitute_command, task_percent, task_progress, task_satisfied,
 };
 pub use id::{ChapterId, IdError, PlayerId, QuestId, ResourceId};
-pub use import::{ImportError, ImportOutcome, ImportReport, ImportWarning, import_default_quests};
+pub use import::{
+    ImportError, ImportOutcome, ImportReport, ImportWarning, export_default_quests,
+    import_default_quests,
+};
 pub use model::{
     BookError, Bounds3i, Chapter, ItemRequirement, ItemStackSpec, Quest, QuestBook, RepeatPolicy,
     RequirementLogic, Reward, Task, Visibility,
 };
-pub use party::{Party, PartyError, PartyId, PartyManager, RewardPolicy};
-pub use storage::{LoadedProgress, STATE_VERSION, StorageError, decode, encode};
+pub use party::{Party, PartyError, PartyId, PartyInfo, PartyManager, RewardPolicy};
+pub use storage::{
+    LoadedProgress, PARTY_VERSION, STATE_VERSION, StorageError, decode, decode_parties, encode,
+    encode_parties, load_parties, load_progress, read_file, save_parties, save_progress,
+    write_atomic,
+};
+pub use ui::{
+    CanvasEdgeView, CanvasNodeView, CanvasViewport, ChapterCanvasView, ChapterListView, EdgeState,
+    EdgeStyle, PartyView, QuestBookView, QuestDetailView, QuestVisualState, Rect, RewardDetailView,
+    SearchFilter, TaskDetailView, UiEffect, UiError, UiIntent, UiState, book_view, canvas_view,
+};
 
 /// The book's resource location in the world's server data.
 ///

@@ -40,6 +40,36 @@ impl Bounds3i {
     pub fn contains(&self, point: [i32; 3]) -> bool {
         (0..3).all(|axis| point[axis] >= self.min[axis] && point[axis] <= self.max[axis])
     }
+
+    /// The centre of the box, rounded down.
+    pub fn center(&self) -> [i32; 3] {
+        [
+            self.min[0] + (self.max[0] - self.min[0]) / 2,
+            self.min[1] + (self.max[1] - self.min[1]) / 2,
+            self.min[2] + (self.max[2] - self.min[2]) / 2,
+        ]
+    }
+
+    /// Whether `point` lies within `range` blocks of the box (a point box for a
+    /// single coordinate).
+    pub fn within(&self, point: [i32; 3], range: u32) -> bool {
+        let squared = (0..3)
+            .map(|axis| {
+                let value = i64::from(point[axis]);
+                let min = i64::from(self.min[axis]);
+                let max = i64::from(self.max[axis]);
+                let delta = if value < min {
+                    min - value
+                } else if value > max {
+                    value - max
+                } else {
+                    0
+                };
+                delta * delta
+            })
+            .sum::<i64>();
+        squared <= i64::from(range) * i64::from(range)
+    }
 }
 
 /// One item and how many of it a task needs.
@@ -89,36 +119,83 @@ impl ItemStackSpec {
     }
 }
 
-/// How many of a quest's prerequisites must be complete to unlock it.
+/// How a quest's prerequisites, or its tasks, combine.
+///
+/// `All`, `Any` and `Exact` are BetterQuesting's original modes. `Xor`,
+/// `Nand`, `Nor` and `Xnor` cover the remaining boolean combinations that
+/// GTNH books use through `questLogic` / `taskLogic`.
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum RequirementLogic {
-    /// Every prerequisite.
+    /// Every prerequisite/task.
+    #[default]
     All,
-    /// At least one prerequisite.
+    /// At least one prerequisite/task.
     Any,
-    /// At least this many prerequisites (BetterQuesting's counted requirement).
+    /// Exactly one prerequisite/task.
+    Xor,
+    /// Not all: at least one is missing.
+    Nand,
+    /// None.
+    Nor,
+    /// All or none.
+    Xnor,
+    /// At least this many (BetterQuesting's counted requirement).
     Exact(NonZeroU32),
 }
 
 impl RequirementLogic {
-    /// Whether `completed` of `total` prerequisites unlock the quest.
+    /// Whether `completed` of `total` prerequisites or tasks satisfy this mode.
     pub fn is_satisfied(self, completed: usize, total: usize) -> bool {
         match self {
             Self::All => completed == total,
             Self::Any => completed >= 1,
+            Self::Xor => completed == 1,
+            Self::Nand => completed < total,
+            Self::Nor => completed == 0,
+            Self::Xnor => completed == 0 || completed == total,
             Self::Exact(required) => completed >= required.get() as usize,
+        }
+    }
+
+    /// The number of prerequisites/tasks that must be complete, when the mode
+    /// has a fixed count. `None` for modes whose answer depends on the total.
+    pub fn required_count(self, total: usize) -> Option<usize> {
+        match self {
+            Self::All => Some(total),
+            Self::Any => Some(1.min(total)),
+            Self::Xor => Some(1),
+            Self::Nand => Some(1),
+            Self::Nor => Some(0),
+            Self::Xnor => Some(0),
+            Self::Exact(required) => Some(required.get() as usize),
+        }
+    }
+
+    /// A short label for reports.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "AND",
+            Self::Any => "OR",
+            Self::Xor => "XOR",
+            Self::Nand => "NAND",
+            Self::Nor => "NOR",
+            Self::Xnor => "XNOR",
+            Self::Exact(_) => "EXACT",
         }
     }
 }
 
 /// When a quest is shown in the book.
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Visibility {
     /// Always shown.
+    #[default]
     Always,
-    /// Shown once the quest is unlocked or done.
+    /// Shown once the quest is unlocked or done (GTNH `NORMAL`).
+    Normal,
+    /// Shown once the quest is unlocked or done (GTNH `UNLOCKED`).
     Unlocked,
     /// Shown once any prerequisite is complete.
     Chain,
@@ -128,12 +205,41 @@ pub enum Visibility {
     Completed,
 }
 
+impl Visibility {
+    /// Parse the numeric GTNH visibility value.
+    pub fn from_gtnh(value: u32) -> Self {
+        match value {
+            1 => Self::Unlocked,
+            2 => Self::Completed,
+            3 => Self::Hidden,
+            4 => Self::Chain,
+            5 => Self::Always,
+            _ => Self::Normal,
+        }
+    }
+
+    /// The numeric GTNH visibility value this mode writes.
+    pub fn to_gtnh(self) -> u32 {
+        match self {
+            Self::Normal => 0,
+            Self::Unlocked => 1,
+            Self::Completed => 2,
+            Self::Hidden => 3,
+            Self::Chain => 4,
+            Self::Always => 5,
+        }
+    }
+}
+
 /// How a repeatable quest becomes available again.
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepeatPolicy {
-    /// How long after a claim the quest may be repeated.
+    /// How long after a claim (or completion, when `relative`) it repeats.
     pub cooldown_seconds: u64,
+    /// Whether the cooldown starts at completion rather than at claim.
+    #[serde(default)]
+    pub relative: bool,
     /// The most times it may be claimed, if the author capped it.
     #[serde(default)]
     pub max_repeats: Option<NonZeroU32>,
@@ -144,6 +250,7 @@ impl RepeatPolicy {
     pub fn new(cooldown_seconds: u64) -> Self {
         Self {
             cooldown_seconds,
+            relative: false,
             max_repeats: None,
         }
     }
@@ -151,6 +258,12 @@ impl RepeatPolicy {
     /// The same policy with a claim cap.
     pub fn with_cap(mut self, max: NonZeroU32) -> Self {
         self.max_repeats = Some(max);
+        self
+    }
+
+    /// The same policy counting from completion instead of claim.
+    pub fn relative(mut self) -> Self {
+        self.relative = true;
         self
     }
 }
@@ -167,6 +280,11 @@ pub enum Task {
         consume: bool,
         /// Whether component data is ignored when matching.
         ignore_nbt: bool,
+        /// Whether a partial stack counts toward the total.
+        partial_match: bool,
+        /// Whether the task is settled by scanning the inventory instead of
+        /// by pickup events.
+        detect: bool,
     },
     /// Have (or hand in) a number of items carrying a tag.
     Tag {
@@ -177,19 +295,17 @@ pub enum Task {
         /// Whether claiming removes them.
         consume: bool,
     },
-    /// Craft a number of an item.
+    /// Craft a number of one or more items.
     Crafting {
-        /// The crafted item.
-        item: ResourceId,
-        /// How many.
-        count: NonZeroU32,
+        /// The crafted items and their counts.
+        items: Vec<ItemRequirement>,
     },
     /// Earn an advancement.
     Advancement {
         /// The advancement id.
         id: ResourceId,
     },
-    /// Kill a number of an entity.
+    /// Kill a number of an entity (GTNH `hunt`).
     Kill {
         /// The entity type.
         entity: ResourceId,
@@ -213,17 +329,80 @@ pub enum Task {
         biome: Option<ResourceId>,
         /// A box, when the author narrowed it.
         bounds: Option<Bounds3i>,
+        /// A range in blocks around `bounds`, when the author gave one.
+        range: Option<u32>,
+        /// A structure id, when the host can identify one.
+        structure: Option<ResourceId>,
     },
     /// Tick a box by hand.
     Checkbox {
         /// The label shown next to the box.
         label: String,
     },
+    /// Earn (or spend) experience points or levels.
+    Experience {
+        /// How many points or levels.
+        amount: NonZeroU32,
+        /// Whether `amount` counts levels instead of points.
+        levels: bool,
+        /// Whether claiming spends the experience.
+        consume: bool,
+    },
+    /// Break a number of a block.
+    BlockBreak {
+        /// The block id.
+        block: ResourceId,
+        /// How many.
+        count: NonZeroU32,
+    },
+    /// Meet (come near) a number of an entity.
+    Meeting {
+        /// The entity type.
+        entity: ResourceId,
+        /// How many distinct meetings or how many entities.
+        count: NonZeroU32,
+        /// The proximity radius in blocks.
+        radius: u32,
+    },
+    /// Hold or hand in a volume of a fluid.
+    Fluid {
+        /// The fluid id.
+        fluid: ResourceId,
+        /// The volume in millibuckets.
+        amount: NonZeroU32,
+        /// Whether claiming drains it.
+        consume: bool,
+    },
+    /// Fire a named trigger.
+    Trigger {
+        /// The trigger id.
+        id: ResourceId,
+    },
+    /// Use an item.
+    InteractItem {
+        /// The item.
+        item: ResourceId,
+        /// How many uses.
+        count: NonZeroU32,
+    },
+    /// Interact with an entity.
+    InteractEntity {
+        /// The entity type.
+        entity: ResourceId,
+        /// How many interactions.
+        count: NonZeroU32,
+    },
+    /// A task kind this build does not model. It is preserved, never
+    /// completed by observation, and can be completed by an operator.
+    Unknown {
+        /// The original task id.
+        kind: String,
+    },
 }
 
 impl Task {
     /// A short kind name for reports and UI.
-    pub fn kind(&self) -> &'static str {
+    pub fn kind(&self) -> &str {
         match self {
             Self::Retrieval { .. } => "retrieval",
             Self::Tag { .. } => "tag",
@@ -233,6 +412,31 @@ impl Task {
             Self::Stat { .. } => "stat",
             Self::Location { .. } => "location",
             Self::Checkbox { .. } => "checkbox",
+            Self::Experience { .. } => "experience",
+            Self::BlockBreak { .. } => "block_break",
+            Self::Meeting { .. } => "meeting",
+            Self::Fluid { .. } => "fluid",
+            Self::Trigger { .. } => "trigger",
+            Self::InteractItem { .. } => "interact_item",
+            Self::InteractEntity { .. } => "interact_entity",
+            Self::Unknown { kind } => kind,
+        }
+    }
+
+    /// Whether the player settles this task by an explicit action (checkbox,
+    /// detect, or operator completion) rather than passive observation.
+    pub fn is_manual(&self) -> bool {
+        matches!(self, Self::Checkbox { .. } | Self::Unknown { .. })
+    }
+
+    /// Whether this task consumes something when the quest is claimed.
+    pub fn consumes(&self) -> bool {
+        match self {
+            Self::Retrieval { consume, .. }
+            | Self::Tag { consume, .. }
+            | Self::Experience { consume, .. }
+            | Self::Fluid { consume, .. } => *consume,
+            _ => false,
         }
     }
 }
@@ -263,6 +467,43 @@ pub enum Reward {
         /// The quest to unlock.
         quest: QuestId,
     },
+    /// Run a server command, with `VAR_NAME` placeholders substituted.
+    Command {
+        /// The command, without its leading slash.
+        command: String,
+        /// An optional label shown in the reward list.
+        #[serde(default)]
+        title: Option<String>,
+    },
+    /// Set a scoreboard value.
+    Scoreboard {
+        /// The objective.
+        objective: String,
+        /// The score to set.
+        score: i32,
+    },
+    /// Give the contents of a loot table, resolved by the host.
+    Loot {
+        /// The loot table id.
+        table: ResourceId,
+        /// How many rolls.
+        rolls: NonZeroU32,
+    },
+}
+
+impl Reward {
+    /// A short kind name for reports and UI.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Item { .. } => "item",
+            Self::Choice { .. } => "choice",
+            Self::Experience { .. } => "experience",
+            Self::QuestUnlock { .. } => "quest_unlock",
+            Self::Command { .. } => "command",
+            Self::Scoreboard { .. } => "scoreboard",
+            Self::Loot { .. } => "loot",
+        }
+    }
 }
 
 /// One quest.
@@ -281,15 +522,39 @@ pub struct Quest {
     pub icon: Option<ResourceId>,
     /// The node position in the chapter graph.
     pub position: (i32, i32),
+    /// The node size, in graph units.
+    #[serde(default = "default_size")]
+    pub size: (i32, i32),
     /// How prerequisites combine.
     #[serde(default = "RequirementLogic::all")]
     pub logic: RequirementLogic,
+    /// How tasks combine.
+    #[serde(default = "RequirementLogic::all")]
+    pub task_logic: RequirementLogic,
     /// When the quest is shown.
     #[serde(default = "Visibility::always")]
     pub visibility: Visibility,
     /// How it repeats, when it does.
     #[serde(default)]
     pub repeatable: Option<RepeatPolicy>,
+    /// Whether the quest is a main-line quest.
+    #[serde(default)]
+    pub is_main: bool,
+    /// Whether completion is announced.
+    #[serde(default)]
+    pub is_silent: bool,
+    /// Whether it may be worked on beside its siblings.
+    #[serde(default)]
+    pub simultaneous: bool,
+    /// Whether rewards are paid without a claim.
+    #[serde(default)]
+    pub auto_claim: bool,
+    /// Whether completion is shared across the whole server.
+    #[serde(default)]
+    pub global_share: bool,
+    /// Whether a party pays this quest's reward once.
+    #[serde(default)]
+    pub party_single_reward: bool,
     /// What the player must do; at least one.
     pub tasks: Vec<Task>,
     /// What completing it gives.
@@ -312,6 +577,10 @@ impl Visibility {
     }
 }
 
+fn default_size() -> (i32, i32) {
+    (28, 28)
+}
+
 impl Quest {
     /// A quest with an id and a title, no task yet.
     pub fn new(id: QuestId, title: impl Into<String>) -> Self {
@@ -321,9 +590,17 @@ impl Quest {
             description: String::new(),
             icon: None,
             position: (0, 0),
+            size: default_size(),
             logic: RequirementLogic::All,
+            task_logic: RequirementLogic::All,
             visibility: Visibility::Always,
             repeatable: None,
+            is_main: false,
+            is_silent: false,
+            simultaneous: false,
+            auto_claim: false,
+            global_share: false,
+            party_single_reward: false,
             tasks: Vec::new(),
             rewards: Vec::new(),
             requires: Vec::new(),
@@ -348,9 +625,21 @@ impl Quest {
         self
     }
 
+    /// Set the node size.
+    pub fn with_size(mut self, width: i32, height: i32) -> Self {
+        self.size = (width.max(1), height.max(1));
+        self
+    }
+
     /// Choose how prerequisites combine.
     pub fn with_logic(mut self, logic: RequirementLogic) -> Self {
         self.logic = logic;
+        self
+    }
+
+    /// Choose how tasks combine.
+    pub fn with_task_logic(mut self, logic: RequirementLogic) -> Self {
+        self.task_logic = logic;
         self
     }
 
@@ -363,6 +652,36 @@ impl Quest {
     /// Make the quest repeat.
     pub fn repeatable(mut self, policy: RepeatPolicy) -> Self {
         self.repeatable = Some(policy);
+        self
+    }
+
+    /// Mark the quest as a main quest.
+    pub fn main_quest(mut self) -> Self {
+        self.is_main = true;
+        self
+    }
+
+    /// Silence completion notices.
+    pub fn silent(mut self) -> Self {
+        self.is_silent = true;
+        self
+    }
+
+    /// Pay rewards without a claim.
+    pub fn auto_claim(mut self) -> Self {
+        self.auto_claim = true;
+        self
+    }
+
+    /// Share completion server-wide.
+    pub fn globally_shared(mut self) -> Self {
+        self.global_share = true;
+        self
+    }
+
+    /// Pay the reward once per party.
+    pub fn party_single_reward(mut self) -> Self {
+        self.party_single_reward = true;
         self
     }
 
@@ -387,6 +706,14 @@ impl Quest {
     /// Whether the quest repeats.
     pub fn is_repeatable(&self) -> bool {
         self.repeatable.is_some()
+    }
+
+    /// The choice reward's options, when it has one.
+    pub fn choice_options(&self) -> Option<&[ItemStackSpec]> {
+        self.rewards.iter().find_map(|reward| match reward {
+            Reward::Choice { options } => Some(options.as_slice()),
+            _ => None,
+        })
     }
 }
 
@@ -493,6 +820,11 @@ pub enum BookError {
         /// The quest.
         quest: QuestId,
     },
+    /// A task has no target.
+    EmptyTask {
+        /// The quest.
+        quest: QuestId,
+    },
     /// A quest has more than one `Choice` reward, so one index could not name
     /// which choice it answers.
     MultipleChoices {
@@ -506,6 +838,15 @@ pub enum BookError {
         /// How many it asks for.
         required: NonZeroU32,
         /// How many it lists.
+        listed: usize,
+    },
+    /// `RequirementLogic::Exact` asks for more tasks than the quest has.
+    ExactExceedsTasks {
+        /// The quest.
+        quest: QuestId,
+        /// How many it asks for.
+        required: NonZeroU32,
+        /// How many it has.
         listed: usize,
     },
     /// The dependency graph itself is invalid.
@@ -539,6 +880,7 @@ impl fmt::Display for BookError {
             Self::EmptyChoice { quest } => {
                 write!(f, "quest {quest} has an empty choice reward")
             }
+            Self::EmptyTask { quest } => write!(f, "quest {quest} has an empty task"),
             Self::MultipleChoices { quest } => {
                 write!(f, "quest {quest} has more than one choice reward")
             }
@@ -549,6 +891,14 @@ impl fmt::Display for BookError {
             } => write!(
                 f,
                 "quest {quest} requires exactly {required} of {listed} prerequisites"
+            ),
+            Self::ExactExceedsTasks {
+                quest,
+                required,
+                listed,
+            } => write!(
+                f,
+                "quest {quest} requires exactly {required} of {listed} tasks"
             ),
             Self::Graph { source } => write!(f, "{source}"),
         }
@@ -655,6 +1005,29 @@ impl QuestBook {
                         listed: quest.requires.len(),
                     });
                 }
+                if let RequirementLogic::Exact(required) = quest.task_logic
+                    && required.get() as usize > quest.tasks.len()
+                {
+                    return Err(BookError::ExactExceedsTasks {
+                        quest: quest.id.clone(),
+                        required,
+                        listed: quest.tasks.len(),
+                    });
+                }
+                for task in &quest.tasks {
+                    let empty = match task {
+                        Task::Retrieval { items, .. } | Task::Crafting { items } => {
+                            items.is_empty()
+                        }
+                        Task::Unknown { .. } => false,
+                        _ => false,
+                    };
+                    if empty {
+                        return Err(BookError::EmptyTask {
+                            quest: quest.id.clone(),
+                        });
+                    }
+                }
                 let mut choices = 0;
                 for reward in &quest.rewards {
                     match reward {
@@ -756,6 +1129,11 @@ impl QuestBook {
         chapters.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
         chapters
     }
+
+    /// Every quest, in dependency order.
+    pub fn quests_in_order(&self) -> impl Iterator<Item = &Quest> {
+        self.order.iter().filter_map(|id| self.quest(id))
+    }
 }
 
 #[cfg(test)]
@@ -836,6 +1214,17 @@ mod tests {
                 .reward(Reward::Item { items: vec![] }),
         )]);
         assert_eq!(item, Err(BookError::EmptyReward { quest: id("a") }));
+
+        let retrieval = QuestBook::new([chapter("one").quest(Quest::new(id("a"), "A").task(
+            Task::Retrieval {
+                items: vec![],
+                consume: false,
+                ignore_nbt: false,
+                partial_match: false,
+                detect: true,
+            },
+        ))]);
+        assert_eq!(retrieval, Err(BookError::EmptyTask { quest: id("a") }));
     }
 
     #[test]
@@ -850,6 +1239,8 @@ mod tests {
                 items: vec![requirement],
                 consume: true,
                 ignore_nbt: true,
+                partial_match: false,
+                detect: true,
             },
         ))])
         .unwrap();
@@ -875,6 +1266,41 @@ mod tests {
                 listed: 1,
             })
         );
+
+        let tasks = QuestBook::new([chapter("one").quest(
+            Quest::new(id("a"), "A")
+                .task(checkbox())
+                .with_task_logic(RequirementLogic::Exact(count(2))),
+        )]);
+        assert_eq!(
+            tasks,
+            Err(BookError::ExactExceedsTasks {
+                quest: id("a"),
+                required: count(2),
+                listed: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn every_logic_mode_is_evaluated_explicitly() {
+        for (mode, expected) in [
+            (RequirementLogic::All, [false, false, true]),
+            (RequirementLogic::Any, [false, true, true]),
+            (RequirementLogic::Xor, [false, true, false]),
+            (RequirementLogic::Nand, [true, true, false]),
+            (RequirementLogic::Nor, [true, false, false]),
+            (RequirementLogic::Xnor, [true, false, true]),
+            (RequirementLogic::Exact(count(2)), [false, false, true]),
+        ] {
+            for (completed, want) in expected.into_iter().enumerate() {
+                assert_eq!(
+                    mode.is_satisfied(completed, 2),
+                    want,
+                    "{mode:?} with {completed} of 2"
+                );
+            }
+        }
     }
 
     #[test]
@@ -908,5 +1334,14 @@ mod tests {
             .map(|chapter| chapter.id.as_str().to_owned())
             .collect();
         assert_eq!(ids, ["a", "b", "z"]);
+    }
+
+    #[test]
+    fn visibility_maps_to_and_from_gtnh_numbers() {
+        for value in 0..=5 {
+            assert_eq!(Visibility::from_gtnh(value).to_gtnh(), value);
+        }
+        assert_eq!(Visibility::from_gtnh(3), Visibility::Hidden);
+        assert_eq!(Visibility::from_gtnh(9), Visibility::Normal);
     }
 }

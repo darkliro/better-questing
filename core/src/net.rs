@@ -1,19 +1,27 @@
 //! The client/server protocol, as plain data.
 //!
 //! This module is the wire contract only. The native adapter maps it onto
-//! Sunrise's payload primitives; tests exercise it without a game.
+//! Sunrise's payload primitives; tests exercise it without a game. The
+//! quest-book packets carry a protocol version in a three-byte envelope so a
+//! client and a server can refuse each other by name instead of misreading a
+//! struct.
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
 
 use crate::engine::QuestStatus;
-use crate::id::{ChapterId, PlayerId, QuestId};
-use crate::party::RewardPolicy;
+use crate::id::{ChapterId, PlayerId, QuestId, ResourceId};
+use crate::model::ItemStackSpec;
+use crate::party::{PartyInfo, RewardPolicy};
 
 /// The largest message this protocol accepts.
 pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+
+/// The quest-book packet version.
+pub const PROTOCOL_VERSION: u16 = 1;
 
 /// A party command a client sends.
 #[non_exhaustive]
@@ -35,6 +43,13 @@ pub enum PartyAction {
         /// The party id.
         party: u64,
     },
+    /// Accept the most recent invitation.
+    Accept,
+    /// Refuse an invitation.
+    Decline {
+        /// The party id.
+        party: u64,
+    },
     /// Leave the current party.
     Leave,
     /// Remove a member.
@@ -44,6 +59,18 @@ pub enum PartyAction {
     },
     /// Show the current party.
     Info,
+    /// Rename the leader's party.
+    Rename {
+        /// The new name.
+        name: String,
+    },
+    /// Transfer leadership.
+    Transfer {
+        /// The new leader.
+        player: PlayerId,
+    },
+    /// Dissolve the party (leader only).
+    Disband,
 }
 
 /// Client to server.
@@ -125,6 +152,190 @@ pub enum ServerMessage {
     },
 }
 
+// ---------------------------------------------------------------------------
+// Quest-book UI packets (the `QuestScreen` contract).
+
+/// One task row in a snapshot.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskSnapshot {
+    /// The task kind.
+    pub kind: String,
+    /// The label the screen shows.
+    pub label: String,
+    /// Current progress.
+    pub current: u32,
+    /// Required progress (1 for one-shot tasks).
+    pub required: u32,
+    /// Whether it is satisfied.
+    pub done: bool,
+    /// Whether Detect applies.
+    pub can_detect: bool,
+    /// Whether Check applies.
+    pub can_check: bool,
+}
+
+/// One reward row in a snapshot.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewardSnapshot {
+    /// The reward kind.
+    pub kind: String,
+    /// The label the screen shows.
+    pub label: String,
+    /// Whether it was granted.
+    pub claimed: bool,
+    /// The choice options for a `Choice` reward.
+    #[serde(default)]
+    pub options: Vec<String>,
+}
+
+/// One quest in a chapter snapshot.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestSnapshot {
+    /// The quest id.
+    pub id: QuestId,
+    /// The title.
+    pub title: String,
+    /// The body.
+    pub description: String,
+    /// The icon.
+    pub icon: Option<ResourceId>,
+    /// The node position.
+    pub position: (i32, i32),
+    /// The node size.
+    pub size: (i32, i32),
+    /// The status.
+    pub status: QuestStatus,
+    /// Whether it is a main quest.
+    pub is_main: bool,
+    /// Whether it repeats.
+    pub repeatable: bool,
+    /// Task rows.
+    pub tasks: Vec<TaskSnapshot>,
+    /// Reward rows.
+    pub rewards: Vec<RewardSnapshot>,
+}
+
+/// One chapter in a snapshot.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChapterSnapshot {
+    /// The chapter id.
+    pub id: ChapterId,
+    /// The title.
+    pub title: String,
+    /// The description.
+    pub description: String,
+    /// The icon.
+    pub icon: Option<ResourceId>,
+    /// Sort order.
+    pub order: i32,
+    /// Its quests.
+    pub quests: Vec<QuestSnapshot>,
+}
+
+/// A full book plus one player's progress.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestSnapshotBook {
+    /// The book id.
+    pub book_id: String,
+    /// The chapters.
+    pub chapters: Vec<ChapterSnapshot>,
+}
+
+/// A client request over the quest-book channel.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClientQuestPacket {
+    /// The protocol the client speaks.
+    Hello {
+        /// The version.
+        protocol: u16,
+    },
+    /// Ask for a full snapshot.
+    RequestSnapshot,
+    /// Scan the inventory for one quest, or every visible quest.
+    Detect {
+        /// The quest, or all.
+        quest: Option<QuestId>,
+    },
+    /// Tick a checkbox task.
+    Check {
+        /// The quest.
+        quest: QuestId,
+        /// The task index.
+        task: u32,
+    },
+    /// Claim one quest.
+    Claim {
+        /// The quest.
+        quest: QuestId,
+        /// The chosen option.
+        choice: Option<u32>,
+    },
+    /// Claim every non-choice reward.
+    ClaimAll,
+    /// A party command.
+    Party(PartyAction),
+}
+
+/// A server answer over the quest-book channel.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServerQuestPacket {
+    /// The protocol the server speaks.
+    Welcome {
+        /// The version.
+        protocol: u16,
+        /// The book id.
+        book_id: String,
+    },
+    /// A full snapshot.
+    Snapshot {
+        /// The book and the player's progress, already projected.
+        snapshot: QuestSnapshotBook,
+        /// One status per quest.
+        statuses: BTreeMap<QuestId, QuestStatus>,
+    },
+    /// One quest's progress changed.
+    ProgressDelta {
+        /// The quest.
+        quest: QuestId,
+        /// Its new status.
+        status: QuestStatus,
+        /// Its task rows.
+        tasks: Vec<TaskSnapshot>,
+    },
+    /// A claim succeeded.
+    ClaimResult {
+        /// The quest.
+        quest: QuestId,
+        /// The stacks granted.
+        granted: Vec<ItemStackSpec>,
+        /// Experience granted, points or levels.
+        experience: Option<(NonZeroU32, bool)>,
+        /// Commands the server ran.
+        commands: Vec<String>,
+        /// A human-readable summary.
+        message: String,
+    },
+    /// The party state.
+    PartyState {
+        /// The party, or none.
+        party: Option<PartyInfo>,
+    },
+    /// A refused request.
+    Error {
+        /// A stable code.
+        code: String,
+        /// A human-readable message.
+        message: String,
+    },
+}
+
 /// Why bytes are not a protocol message.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,6 +350,13 @@ pub enum ProtocolError {
         /// What the decoder saw.
         reason: String,
     },
+    /// The packet is for another protocol version.
+    UnsupportedVersion {
+        /// The version found.
+        found: u16,
+    },
+    /// The envelope names another packet kind.
+    WrongKind,
 }
 
 impl fmt::Display for ProtocolError {
@@ -146,6 +364,10 @@ impl fmt::Display for ProtocolError {
         match self {
             Self::TooLarge { bytes } => write!(f, "message is {bytes} bytes, over the cap"),
             Self::Malformed { reason } => write!(f, "malformed message: {reason}"),
+            Self::UnsupportedVersion { found } => {
+                write!(f, "protocol version {found} is not supported")
+            }
+            Self::WrongKind => f.write_str("the packet envelope names another direction"),
         }
     }
 }
@@ -189,6 +411,74 @@ pub fn encode_server(message: &ServerMessage) -> Result<Vec<u8>, ProtocolError> 
 /// Decode a server message.
 pub fn decode_server(bytes: &[u8]) -> Result<ServerMessage, ProtocolError> {
     decode(bytes)
+}
+
+const CLIENT_KIND: u8 = b'C';
+const SERVER_KIND: u8 = b'S';
+
+fn envelope(kind: u8, bytes: Vec<u8>) -> Result<Vec<u8>, ProtocolError> {
+    let total = bytes.len().saturating_add(3);
+    if total > MAX_MESSAGE_BYTES {
+        return Err(ProtocolError::TooLarge { bytes: total });
+    }
+    let mut out = Vec::with_capacity(total);
+    out.push(kind);
+    out.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+    out.extend_from_slice(&bytes);
+    Ok(out)
+}
+
+fn open_envelope(bytes: &[u8], kind: u8) -> Result<Vec<u8>, ProtocolError> {
+    if bytes.len() > MAX_MESSAGE_BYTES {
+        return Err(ProtocolError::TooLarge { bytes: bytes.len() });
+    }
+    if bytes.len() < 3 {
+        return Err(ProtocolError::Malformed {
+            reason: "packet is shorter than its envelope".to_owned(),
+        });
+    }
+    if bytes[0] != kind {
+        return Err(ProtocolError::WrongKind);
+    }
+    let found = u16::from_be_bytes([bytes[1], bytes[2]]);
+    if found != PROTOCOL_VERSION {
+        return Err(ProtocolError::UnsupportedVersion { found });
+    }
+    Ok(bytes[3..].to_vec())
+}
+
+/// Encode a client quest packet with its version envelope.
+pub fn encode_client_packet(packet: &ClientQuestPacket) -> Result<Vec<u8>, ProtocolError> {
+    envelope(CLIENT_KIND, encode(packet)?)
+}
+
+/// Decode a client quest packet, refusing another protocol version.
+pub fn decode_client_packet(bytes: &[u8]) -> Result<ClientQuestPacket, ProtocolError> {
+    decode(&open_envelope(bytes, CLIENT_KIND)?)
+}
+
+/// Encode a server quest packet with its version envelope.
+pub fn encode_server_packet(packet: &ServerQuestPacket) -> Result<Vec<u8>, ProtocolError> {
+    envelope(SERVER_KIND, encode(packet)?)
+}
+
+/// Decode a server quest packet, refusing another protocol version.
+pub fn decode_server_packet(bytes: &[u8]) -> Result<ServerQuestPacket, ProtocolError> {
+    decode(&open_envelope(bytes, SERVER_KIND)?)
+}
+
+/// Encode a quest packet as JSON without the envelope (for a JSON transport).
+pub fn encode_client_packet_json(packet: &ClientQuestPacket) -> Result<String, ProtocolError> {
+    serde_json::to_string(packet).map_err(|error| ProtocolError::Malformed {
+        reason: error.to_string(),
+    })
+}
+
+/// Decode a quest packet from JSON without the envelope.
+pub fn decode_client_packet_json(text: &str) -> Result<ClientQuestPacket, ProtocolError> {
+    serde_json::from_str(text).map_err(|error| ProtocolError::Malformed {
+        reason: error.to_string(),
+    })
 }
 
 #[cfg(test)]
@@ -243,5 +533,67 @@ mod tests {
                 bytes: MAX_MESSAGE_BYTES + 1
             })
         );
+    }
+
+    #[test]
+    fn quest_packets_round_trip_over_the_binary_envelope_and_json() {
+        let packets = [
+            ClientQuestPacket::Hello {
+                protocol: PROTOCOL_VERSION,
+            },
+            ClientQuestPacket::RequestSnapshot,
+            ClientQuestPacket::Detect { quest: None },
+            ClientQuestPacket::Check {
+                quest: QuestId::new("a").unwrap(),
+                task: 0,
+            },
+            ClientQuestPacket::Claim {
+                quest: QuestId::new("a").unwrap(),
+                choice: Some(0),
+            },
+            ClientQuestPacket::ClaimAll,
+            ClientQuestPacket::Party(PartyAction::Rename {
+                name: "Steel".to_owned(),
+            }),
+        ];
+        for packet in packets {
+            let bytes = encode_client_packet(&packet).unwrap();
+            assert_eq!(decode_client_packet(&bytes).unwrap(), packet);
+            let json = encode_client_packet_json(&packet).unwrap();
+            assert_eq!(decode_client_packet_json(&json).unwrap(), packet);
+        }
+    }
+
+    #[test]
+    fn a_wrong_envelope_or_version_is_refused_by_name() {
+        let bytes = encode_client_packet(&ClientQuestPacket::RequestSnapshot).unwrap();
+        assert_eq!(decode_server_packet(&bytes), Err(ProtocolError::WrongKind));
+        let mut other = bytes.clone();
+        other[1] = 0;
+        other[2] = 99;
+        assert_eq!(
+            decode_client_packet(&other),
+            Err(ProtocolError::UnsupportedVersion { found: 99 })
+        );
+    }
+
+    #[test]
+    fn a_server_snapshot_round_trips() {
+        let packet = ServerQuestPacket::Snapshot {
+            snapshot: QuestSnapshotBook {
+                book_id: "gtnh".to_owned(),
+                chapters: vec![ChapterSnapshot {
+                    id: ChapterId::new("start").unwrap(),
+                    title: "Start".to_owned(),
+                    description: String::new(),
+                    icon: None,
+                    order: 0,
+                    quests: Vec::new(),
+                }],
+            },
+            statuses: BTreeMap::new(),
+        };
+        let bytes = encode_server_packet(&packet).unwrap();
+        assert_eq!(decode_server_packet(&bytes).unwrap(), packet);
     }
 }

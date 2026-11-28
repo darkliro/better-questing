@@ -1,10 +1,14 @@
-//! Progression and transactional rewards.
+//! Progression, task observation and transactional rewards.
 //!
 //! The engine is host-agnostic. It owns the state machine
 //! `Locked → Unlocked → Complete → Claimed` and the task counters; the host
 //! owns the world (inventory, experience, advancements, position). A claim
 //! checks every precondition before it mutates anything: an item handed in and
 //! a reward handed out either both happen or neither does.
+//!
+//! Time is injected. Nothing here reads the system clock: callers pass the
+//! current tick or second count to [`Engine::evaluate_at`] and
+//! [`Engine::claim_at`], so repeat cooldowns are deterministic and testable.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -14,11 +18,19 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::id::{QuestId, ResourceId};
-use crate::model::{ItemRequirement, ItemStackSpec, Quest, QuestBook, Task, Visibility};
+use crate::model::{
+    Bounds3i, ItemRequirement, ItemStackSpec, Quest, QuestBook, RepeatPolicy, Reward, Task,
+    Visibility,
+};
+
+/// The counter key experience points use.
+const XP_POINTS: &str = "experience:points";
+/// The counter key experience levels use.
+const XP_LEVELS: &str = "experience:levels";
 
 /// Where a quest stands for one player.
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum QuestStatus {
     /// Prerequisites are not met yet.
     #[default]
@@ -36,28 +48,40 @@ impl QuestStatus {
     pub fn is_done(self) -> bool {
         matches!(self, Self::Complete | Self::Claimed)
     }
+
+    /// A short label for chat and reports.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Locked => "locked",
+            Self::Unlocked => "unlocked",
+            Self::Complete => "complete",
+            Self::Claimed => "claimed",
+        }
+    }
 }
 
 /// One task's counters.
 ///
 /// `counts` is keyed by the thing observed (`item`, `entity`, `tag`,
-/// `kind|id`), so a retrieval task with several items keeps one counter each.
+/// `kind|id`, `block`, `fluid`), so a multi-target task keeps one counter each.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskProgress {
     /// Per-key counters.
     pub counts: BTreeMap<String, u32>,
-    /// Whether a one-shot task (advancement, checkbox) is done.
+    /// Whether a one-shot task (advancement, checkbox, trigger) is done.
     pub done: bool,
 }
 
 impl TaskProgress {
-    fn add(&mut self, key: &str, amount: u32) {
+    /// Add `amount` to `key`, saturating.
+    pub fn add(&mut self, key: &str, amount: u32) {
         let counter = self.counts.entry(key.to_owned()).or_default();
         *counter = counter.saturating_add(amount);
     }
 
-    fn raise_to(&mut self, key: &str, value: u32) {
+    /// Raise `key` to at least `value`.
+    pub fn raise_to(&mut self, key: &str, value: u32) {
         let counter = self.counts.entry(key.to_owned()).or_default();
         if value > *counter {
             *counter = value;
@@ -67,6 +91,17 @@ impl TaskProgress {
     /// The counter for `key`.
     pub fn count(&self, key: &str) -> u32 {
         self.counts.get(key).copied().unwrap_or(0)
+    }
+
+    /// The greatest counter, useful for single-target tasks.
+    pub fn total(&self) -> u32 {
+        self.counts.values().copied().max().unwrap_or(0)
+    }
+
+    /// Reset every counter and the one-shot flag.
+    pub fn reset(&mut self) {
+        self.counts.clear();
+        self.done = false;
     }
 }
 
@@ -79,7 +114,14 @@ pub struct QuestProgress {
     /// One entry per task, in book order.
     pub tasks: Vec<TaskProgress>,
     /// How many times a repeatable quest was claimed.
+    #[serde(default)]
     pub repeats: u32,
+    /// When the quest was last claimed, in caller-supplied seconds.
+    #[serde(default)]
+    pub claimed_at: Option<u64>,
+    /// When the quest last became complete, in caller-supplied seconds.
+    #[serde(default)]
+    pub completed_at: Option<u64>,
 }
 
 impl QuestProgress {
@@ -89,7 +131,18 @@ impl QuestProgress {
             status: QuestStatus::Locked,
             tasks: vec![TaskProgress::default(); quest.tasks.len()],
             repeats: 0,
+            claimed_at: None,
+            completed_at: None,
         }
+    }
+
+    /// Reset the task counters but keep the claim history.
+    pub fn reset_tasks(&mut self) {
+        for task in &mut self.tasks {
+            task.reset();
+        }
+        self.claimed_at = None;
+        self.completed_at = None;
     }
 }
 
@@ -123,11 +176,24 @@ impl Progress {
         self.quests.get(id)
     }
 
+    /// The mutable entry for `id`.
+    pub fn get_mut(&mut self, id: &QuestId) -> Option<&mut QuestProgress> {
+        self.quests.get_mut(id)
+    }
+
     /// The state of `id`, defaulting to locked when absent.
     pub fn status(&self, id: &QuestId) -> QuestStatus {
         self.quests
             .get(id)
             .map_or(QuestStatus::Locked, |q| q.status)
+    }
+
+    /// How many quests are done or claimed.
+    pub fn done_count(&self) -> usize {
+        self.quests
+            .values()
+            .filter(|state| state.status.is_done())
+            .count()
     }
 }
 
@@ -139,16 +205,19 @@ pub struct Position {
     pub dimension: ResourceId,
     /// The biome, when the host knows it.
     pub biome: Option<ResourceId>,
+    /// A structure id, when the host knows one.
+    pub structure: Option<ResourceId>,
     /// Block coordinates.
     pub block: [i32; 3],
 }
 
 impl Position {
-    /// A position in `dimension` with no biome filter.
+    /// A position in `dimension` with no biome or structure filter.
     pub fn new(dimension: ResourceId, block: [i32; 3]) -> Self {
         Self {
             dimension,
             biome: None,
+            structure: None,
             block,
         }
     }
@@ -156,6 +225,12 @@ impl Position {
     /// The same position with a known biome.
     pub fn with_biome(mut self, biome: ResourceId) -> Self {
         self.biome = Some(biome);
+        self
+    }
+
+    /// The same position with a known structure.
+    pub fn with_structure(mut self, structure: ResourceId) -> Self {
+        self.structure = Some(structure);
         self
     }
 }
@@ -190,6 +265,11 @@ pub enum QuestEvent {
         /// The advancement id.
         id: ResourceId,
     },
+    /// A named trigger fired.
+    Trigger {
+        /// The trigger id.
+        id: ResourceId,
+    },
     /// A mob was killed.
     Kill {
         /// The entity type.
@@ -212,6 +292,48 @@ pub enum QuestEvent {
         quest: QuestId,
         /// The task index.
         task: usize,
+    },
+    /// A block was broken.
+    BlockBreak {
+        /// The block id.
+        block: ResourceId,
+        /// How many.
+        count: u32,
+    },
+    /// An item was used.
+    InteractItem {
+        /// The item.
+        item: ResourceId,
+        /// How many uses.
+        count: u32,
+    },
+    /// An entity was interacted with.
+    InteractEntity {
+        /// The entity type.
+        entity: ResourceId,
+        /// How many.
+        count: u32,
+    },
+    /// The player came near an entity.
+    Meet {
+        /// The entity type.
+        entity: ResourceId,
+        /// How many.
+        count: u32,
+    },
+    /// The player handled a volume of fluid.
+    Fluid {
+        /// The fluid id.
+        fluid: ResourceId,
+        /// The volume in millibuckets.
+        amount: u32,
+    },
+    /// Experience was collected.
+    Experience {
+        /// Points or levels.
+        amount: u32,
+        /// Whether `amount` counts levels.
+        levels: bool,
     },
 }
 
@@ -238,6 +360,29 @@ pub trait ClaimHost {
 
     /// Record a direct quest unlock.
     fn unlock_quest(&mut self, quest: &QuestId);
+
+    /// The player's experience points and levels, when the host knows them.
+    fn experience(&self) -> (u32, u32) {
+        (0, 0)
+    }
+
+    /// Spend experience points or levels.
+    fn take_experience(&mut self, _amount: NonZeroU32, _levels: bool) -> Result<(), EngineError> {
+        Err(EngineError::InsufficientExperience)
+    }
+
+    /// Resolve a loot table to the stacks it drops, when the host can.
+    fn resolve_loot(&self, _table: &ResourceId, _rolls: NonZeroU32) -> Option<Vec<ItemStackSpec>> {
+        None
+    }
+
+    /// Set a scoreboard value.
+    fn set_scoreboard(&mut self, _objective: &str, _score: i32) {}
+
+    /// Values available to a command reward's `VAR_NAME` placeholders.
+    fn command_variables(&self) -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
 
     /// Whether every requirement is available, grouping duplicates.
     fn can_take_many(&self, items: &[ItemRequirement]) -> bool {
@@ -283,12 +428,19 @@ pub enum EngineError {
     },
     /// The player lacks the items a consume task asks for.
     InsufficientItems,
+    /// The player lacks the experience a consume task asks for.
+    InsufficientExperience,
     /// The reward does not fit in the inventory.
     InventoryFull,
-    /// A consuming tag task cannot be settled by this host yet.
+    /// A consuming task cannot be settled by this host yet.
     UnsupportedConsume {
         /// The task index.
         task: usize,
+    },
+    /// The host cannot resolve a loot table.
+    UnresolvedLoot {
+        /// The table.
+        table: ResourceId,
     },
     /// The host refused an operation after its preconditions passed.
     HostRefused {
@@ -309,10 +461,14 @@ impl fmt::Display for EngineError {
                 None => write!(f, "quest {quest} needs a choice option"),
             },
             Self::InsufficientItems => f.write_str("the player does not have the required items"),
+            Self::InsufficientExperience => {
+                f.write_str("the player does not have the required experience")
+            }
             Self::InventoryFull => f.write_str("the reward does not fit in the inventory"),
             Self::UnsupportedConsume { task } => {
-                write!(f, "task {task} cannot consume a tag on this host")
+                write!(f, "task {task} cannot consume its target on this host")
             }
+            Self::UnresolvedLoot { table } => write!(f, "loot table {table} is not known here"),
             Self::HostRefused { operation } => write!(f, "the host refused {operation}"),
         }
     }
@@ -322,7 +478,7 @@ impl std::error::Error for EngineError {}
 
 /// What a successful claim did.
 #[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct ClaimOutcome {
     /// The stacks handed out.
     pub granted: Vec<ItemStackSpec>,
@@ -332,6 +488,10 @@ pub struct ClaimOutcome {
     pub experience: Option<(NonZeroU32, bool)>,
     /// Quests unlocked directly.
     pub unlocked: Vec<QuestId>,
+    /// Commands the host must run after the state is saved.
+    pub commands: Vec<String>,
+    /// Scoreboard updates already applied through the host.
+    pub scoreboard: Vec<(String, i32)>,
     /// Whether the quest reset for another round.
     pub repeated: bool,
 }
@@ -390,22 +550,67 @@ impl Engine {
         }
     }
 
+    /// Feed one observation to one task only.
+    ///
+    /// This is what proximity tasks need: a meeting can count for one quest's
+    /// radius and not another's on the same tick.
+    pub fn observe_one(
+        &self,
+        progress: &mut Progress,
+        quest_id: &QuestId,
+        task_index: usize,
+        event: &QuestEvent,
+    ) {
+        progress.ensure(&self.book);
+        let Some(definition) = self
+            .book
+            .quest(quest_id)
+            .and_then(|quest| quest.tasks.get(task_index))
+        else {
+            return;
+        };
+        if let Some(state) = progress
+            .quests
+            .get_mut(quest_id)
+            .and_then(|state| state.tasks.get_mut(task_index))
+        {
+            observe_task(definition, state, event);
+        }
+    }
+
     /// Recompute unlock and completion states, returning newly completed quests.
     ///
     /// `position` lets location tasks match; pass `None` when the host has no
-    /// player loaded. Calling this is cheap enough for a throttled tick.
-    pub fn evaluate(&self, progress: &mut Progress, position: Option<&Position>) -> Vec<QuestId> {
+    /// player loaded. `now` is the caller's clock in seconds.
+    pub fn evaluate_at(
+        &self,
+        progress: &mut Progress,
+        position: Option<&Position>,
+        now: u64,
+    ) -> Vec<QuestId> {
         progress.ensure(&self.book);
         let mut completed = Vec::new();
         for id in self.book.order() {
-            let quest = self
-                .book
-                .quest(id)
-                .expect("the order only names quests in the book");
-            let status = progress.status(id);
-            if status == QuestStatus::Claimed {
+            let Some(quest) = self.book.quest(id) else {
                 continue;
+            };
+            let status = progress.status(id);
+
+            // A claimed repeatable quest may become available again.
+            if status == QuestStatus::Claimed {
+                let Some(state) = progress.quests.get(id) else {
+                    continue;
+                };
+                if !repeat_ready(quest, state, now) {
+                    continue;
+                }
+                if let Some(state) = progress.quests.get_mut(id) {
+                    state.status = QuestStatus::Locked;
+                    state.reset_tasks();
+                }
             }
+
+            let status = progress.status(id);
             let prerequisites_done = quest
                 .requires
                 .iter()
@@ -428,17 +633,144 @@ impl Engine {
             if state.status == QuestStatus::Locked {
                 state.status = QuestStatus::Unlocked;
             }
-            let done = quest.tasks.iter().enumerate().all(|(index, task)| {
-                state
-                    .tasks
-                    .get(index)
-                    .is_some_and(|state| task_satisfied(task, state, position))
-            });
+            let done_tasks = quest
+                .tasks
+                .iter()
+                .enumerate()
+                .filter(|(index, task)| {
+                    state
+                        .tasks
+                        .get(*index)
+                        .is_some_and(|state| task_satisfied(task, state, position))
+                })
+                .count();
+            let done = quest.task_logic.is_satisfied(done_tasks, quest.tasks.len());
             if done && state.status == QuestStatus::Unlocked {
                 state.status = QuestStatus::Complete;
+                state.completed_at = Some(now);
                 completed.push(id.clone());
             }
         }
+        completed
+    }
+
+    /// [`Engine::evaluate_at`] with a zero clock.
+    pub fn evaluate(&self, progress: &mut Progress, position: Option<&Position>) -> Vec<QuestId> {
+        self.evaluate_at(progress, position, 0)
+    }
+
+    /// Whether `quest` should be listed for this progress (visibility rules).
+    pub fn is_visible(&self, progress: &Progress, quest: &Quest) -> bool {
+        let status = progress.status(&quest.id);
+        match quest.visibility {
+            Visibility::Always => true,
+            Visibility::Normal | Visibility::Unlocked => status != QuestStatus::Locked,
+            Visibility::Chain => {
+                status.is_done()
+                    || quest
+                        .requires
+                        .iter()
+                        .any(|prerequisite| progress.status(prerequisite).is_done())
+            }
+            Visibility::Hidden => false,
+            Visibility::Completed => status.is_done(),
+        }
+    }
+
+    /// Every visible quest, in dependency order.
+    pub fn visible_quests<'a>(&'a self, progress: &Progress) -> Vec<&'a Quest> {
+        self.book
+            .quests_in_order()
+            .filter(|quest| self.is_visible(progress, quest))
+            .collect()
+    }
+
+    /// Settle retrieval and experience tasks from the host's current state,
+    /// without consuming anything.
+    ///
+    /// This is `/bq_user detect` and the screen's Detect button. Returns the
+    /// quests that became complete.
+    pub fn detect(
+        &self,
+        progress: &mut Progress,
+        host: &dyn ClaimHost,
+        quest_id: &QuestId,
+        position: Option<&Position>,
+        now: u64,
+    ) -> Result<Vec<QuestId>, EngineError> {
+        let quest = self
+            .book
+            .quest(quest_id)
+            .ok_or_else(|| EngineError::UnknownQuest {
+                quest: quest_id.clone(),
+            })?;
+        progress.ensure(&self.book);
+        let (points, levels) = host.experience();
+        for (index, task) in quest.tasks.iter().enumerate() {
+            let Some(state) = progress
+                .quests
+                .get_mut(quest_id)
+                .and_then(|state| state.tasks.get_mut(index))
+            else {
+                continue;
+            };
+            match task {
+                Task::Retrieval {
+                    items,
+                    detect: true,
+                    ..
+                } => {
+                    for requirement in items {
+                        state.raise_to(
+                            &requirement.item.to_string(),
+                            host.item_count(&requirement.item),
+                        );
+                    }
+                }
+                Task::Experience {
+                    amount,
+                    levels: is_levels,
+                    ..
+                } => {
+                    let held = if *is_levels { levels } else { points };
+                    state.raise_to(experience_key(*is_levels), held.min(amount.get()));
+                }
+                Task::Tag { .. } | Task::Fluid { .. } => {
+                    // Tags and fluids are host-specific and are settled by the
+                    // host's observation events; detect leaves them untouched.
+                }
+                _ => {}
+            }
+        }
+        Ok(self.evaluate_at(progress, position, now))
+    }
+
+    /// Detect every visible quest that has a detectable task.
+    pub fn detect_all(
+        &self,
+        progress: &mut Progress,
+        host: &dyn ClaimHost,
+        position: Option<&Position>,
+        now: u64,
+    ) -> Vec<QuestId> {
+        let ids: Vec<QuestId> =
+            self.visible_quests(progress)
+                .into_iter()
+                .filter(|quest| {
+                    quest.tasks.iter().any(|task| {
+                        matches!(task, Task::Retrieval { .. } | Task::Experience { .. })
+                    })
+                })
+                .map(|quest| quest.id.clone())
+                .collect();
+        let mut completed = Vec::new();
+        for id in ids {
+            if let Ok(mut newly) = self.detect(progress, host, &id, position, now) {
+                completed.append(&mut newly);
+            }
+        }
+        completed.sort();
+        completed.dedup();
         completed
     }
 
@@ -449,6 +781,18 @@ impl Engine {
         host: &mut dyn ClaimHost,
         quest_id: &QuestId,
         choice: Option<usize>,
+    ) -> Result<ClaimOutcome, EngineError> {
+        self.claim_at(progress, host, quest_id, choice, 0)
+    }
+
+    /// [`Engine::claim`] recording the claim time for repeat cooldowns.
+    pub fn claim_at(
+        &self,
+        progress: &mut Progress,
+        host: &mut dyn ClaimHost,
+        quest_id: &QuestId,
+        choice: Option<usize>,
+        now: u64,
     ) -> Result<ClaimOutcome, EngineError> {
         let quest = self
             .book
@@ -477,11 +821,7 @@ impl Engine {
             }
         }
 
-        let choice_reward = quest.rewards.iter().find_map(|reward| match reward {
-            crate::model::Reward::Choice { options } => Some(options),
-            _ => None,
-        });
-        let chosen = match (choice_reward, choice) {
+        let chosen = match (quest.choice_options(), choice) {
             (Some(options), Some(index)) if index < options.len() => options.get(index).cloned(),
             (Some(_), _) => {
                 return Err(EngineError::InvalidChoice {
@@ -499,6 +839,7 @@ impl Engine {
         };
 
         let mut consumed = Vec::new();
+        let mut consumed_experience: Option<(NonZeroU32, bool)> = None;
         for (index, task) in quest.tasks.iter().enumerate() {
             match task {
                 Task::Retrieval {
@@ -508,7 +849,14 @@ impl Engine {
                 } => {
                     consumed.extend(items.iter().cloned());
                 }
-                Task::Tag { consume: true, .. } => {
+                Task::Experience {
+                    amount,
+                    levels,
+                    consume: true,
+                } => {
+                    consumed_experience = Some((*amount, *levels));
+                }
+                Task::Tag { consume: true, .. } | Task::Fluid { consume: true, .. } => {
                     return Err(EngineError::UnsupportedConsume { task: index });
                 }
                 _ => {}
@@ -518,23 +866,47 @@ impl Engine {
         let mut granted = Vec::new();
         let mut experience = None;
         let mut unlocked = Vec::new();
+        let mut commands = Vec::new();
+        let mut scoreboard = Vec::new();
+        let variables = host.command_variables();
         for reward in &quest.rewards {
             match reward {
-                crate::model::Reward::Item { items } => granted.extend(items.iter().cloned()),
-                crate::model::Reward::Choice { .. } => {
+                Reward::Item { items } => granted.extend(items.iter().cloned()),
+                Reward::Choice { .. } => {
                     if let Some(stack) = &chosen {
                         granted.push(stack.clone());
                     }
                 }
-                crate::model::Reward::Experience { amount, levels } => {
+                Reward::Experience { amount, levels } => {
                     experience = Some((*amount, *levels));
                 }
-                crate::model::Reward::QuestUnlock { quest } => unlocked.push(quest.clone()),
+                Reward::QuestUnlock { quest } => unlocked.push(quest.clone()),
+                Reward::Command { command, .. } => {
+                    commands.push(substitute_command(command, &variables));
+                }
+                Reward::Scoreboard { objective, score } => {
+                    scoreboard.push((objective.clone(), *score));
+                }
+                Reward::Loot { table, rolls } => {
+                    let stacks = host.resolve_loot(table, *rolls).ok_or_else(|| {
+                        EngineError::UnresolvedLoot {
+                            table: table.clone(),
+                        }
+                    })?;
+                    granted.extend(stacks);
+                }
             }
         }
 
         if !consumed.is_empty() && !host.can_take_many(&consumed) {
             return Err(EngineError::InsufficientItems);
+        }
+        if let Some((amount, levels)) = consumed_experience {
+            let (points, level_count) = host.experience();
+            let held = if levels { level_count } else { points };
+            if held < amount.get() {
+                return Err(EngineError::InsufficientExperience);
+            }
         }
         if !granted.iter().all(|stack| host.can_accept(stack)) {
             return Err(EngineError::InventoryFull);
@@ -544,6 +916,12 @@ impl Engine {
             host.take_many(&consumed)
                 .map_err(|_| EngineError::HostRefused {
                     operation: "take items",
+                })?;
+        }
+        if let Some((amount, levels)) = consumed_experience {
+            host.take_experience(amount, levels)
+                .map_err(|_| EngineError::HostRefused {
+                    operation: "take experience",
                 })?;
         }
         if !granted.is_empty() {
@@ -558,23 +936,32 @@ impl Engine {
         for quest in &unlocked {
             host.unlock_quest(quest);
         }
+        for (objective, score) in &scoreboard {
+            host.set_scoreboard(objective, *score);
+        }
 
-        let state = progress
-            .quests
-            .get_mut(quest_id)
-            .expect("checked above and the map is not mutated until now");
+        let state =
+            progress
+                .quests
+                .get_mut(quest_id)
+                .ok_or_else(|| EngineError::NotInitialized {
+                    quest: quest_id.clone(),
+                })?;
         state.status = QuestStatus::Claimed;
+        state.claimed_at = Some(now);
         state.repeats = state.repeats.saturating_add(1);
         let repeats_left = quest
             .repeatable
             .and_then(|policy| policy.max_repeats)
             .is_none_or(|max| state.repeats < max.get());
         let repeated = quest.repeatable.is_some() && repeats_left;
-        if repeated {
+        if repeated
+            && quest
+                .repeatable
+                .is_some_and(|policy| policy.cooldown_seconds == 0)
+        {
             state.status = QuestStatus::Unlocked;
-            for task in &mut state.tasks {
-                *task = TaskProgress::default();
-            }
+            state.reset_tasks();
         }
 
         Ok(ClaimOutcome {
@@ -582,27 +969,121 @@ impl Engine {
             consumed,
             experience,
             unlocked,
+            commands,
+            scoreboard,
             repeated,
         })
     }
 
-    /// Whether `quest` should be listed for this progress (visibility rules).
-    pub fn is_visible(&self, progress: &Progress, quest: &Quest) -> bool {
-        let status = progress.status(&quest.id);
-        match quest.visibility {
-            Visibility::Always => true,
-            Visibility::Unlocked => status != QuestStatus::Locked,
-            Visibility::Chain => {
-                status.is_done()
-                    || quest
-                        .requires
-                        .iter()
-                        .any(|prerequisite| progress.status(prerequisite).is_done())
+    /// Claim every complete quest that has no choice reward.
+    pub fn claim_all(
+        &self,
+        progress: &mut Progress,
+        host: &mut dyn ClaimHost,
+        now: u64,
+    ) -> Vec<(QuestId, ClaimOutcome)> {
+        let ids: Vec<QuestId> = self
+            .book
+            .order()
+            .iter()
+            .filter(|id| progress.status(id) == QuestStatus::Complete)
+            .filter(|id| {
+                self.book
+                    .quest(id)
+                    .is_some_and(|quest| quest.choice_options().is_none())
+            })
+            .cloned()
+            .collect();
+        let mut outcomes = Vec::new();
+        for id in ids {
+            if let Ok(outcome) = self.claim_at(progress, host, &id, None, now) {
+                outcomes.push((id, outcome));
             }
-            Visibility::Hidden => false,
-            Visibility::Completed => status.is_done(),
+        }
+        outcomes
+    }
+
+    /// Mark `quest` complete for an operator, whatever its tasks say.
+    pub fn force_complete(
+        &self,
+        progress: &mut Progress,
+        quest_id: &QuestId,
+    ) -> Result<(), EngineError> {
+        let quest = self
+            .book
+            .quest(quest_id)
+            .ok_or_else(|| EngineError::UnknownQuest {
+                quest: quest_id.clone(),
+            })?;
+        progress.ensure(&self.book);
+        let state =
+            progress
+                .quests
+                .get_mut(quest_id)
+                .ok_or_else(|| EngineError::NotInitialized {
+                    quest: quest_id.clone(),
+                })?;
+        state.status = QuestStatus::Complete;
+        for (index, task) in quest.tasks.iter().enumerate() {
+            if let Some(task_state) = state.tasks.get_mut(index) {
+                task_state.done = true;
+                fill_counters(task, task_state);
+            }
+        }
+        Ok(())
+    }
+
+    /// Forget one quest's progress.
+    pub fn reset_quest(&self, progress: &mut Progress, quest_id: &QuestId) {
+        if let Some(quest) = self.book.quest(quest_id) {
+            progress
+                .quests
+                .insert(quest_id.clone(), QuestProgress::new(quest));
         }
     }
+
+    /// Forget every quest's progress and reinsert defaults.
+    pub fn reset_all(&self, progress: &mut Progress) {
+        *progress = Progress::new();
+        progress.ensure(&self.book);
+    }
+
+    /// Allow a claim again without touching the task counters.
+    pub fn claim_reset(&self, progress: &mut Progress, quest_id: &QuestId) -> bool {
+        let Some(state) = progress.quests.get_mut(quest_id) else {
+            return false;
+        };
+        if state.status != QuestStatus::Claimed {
+            return false;
+        }
+        state.status = QuestStatus::Complete;
+        state.claimed_at = None;
+        true
+    }
+}
+
+fn experience_key(levels: bool) -> &'static str {
+    if levels { XP_LEVELS } else { XP_POINTS }
+}
+
+fn repeat_ready(quest: &Quest, state: &QuestProgress, now: u64) -> bool {
+    let Some(policy) = quest.repeatable else {
+        return false;
+    };
+    if let Some(max) = policy.max_repeats
+        && state.repeats >= max.get()
+    {
+        return false;
+    }
+    let start = if policy.relative {
+        state.completed_at.or(state.claimed_at)
+    } else {
+        state.claimed_at
+    };
+    let Some(start) = start else {
+        return true;
+    };
+    now >= start.saturating_add(policy.cooldown_seconds)
 }
 
 fn observe_task(definition: &Task, state: &mut TaskProgress, event: &QuestEvent) {
@@ -622,15 +1103,18 @@ fn observe_task(definition: &Task, state: &mut TaskProgress, event: &QuestEvent)
             state.add(&tag.to_string(), *count);
         }
         (
-            Task::Crafting { item, .. },
+            Task::Crafting { items },
             QuestEvent::Craft {
                 item: observed,
                 count,
             },
-        ) if item == observed => {
-            state.add(&item.to_string(), *count);
+        ) if items.iter().any(|required| &required.item == observed) => {
+            state.add(&observed.to_string(), *count);
         }
         (Task::Advancement { id }, QuestEvent::Advancement { id: observed }) if id == observed => {
+            state.done = true;
+        }
+        (Task::Trigger { id }, QuestEvent::Trigger { id: observed }) if id == observed => {
             state.done = true;
         }
         (
@@ -652,6 +1136,59 @@ fn observe_task(definition: &Task, state: &mut TaskProgress, event: &QuestEvent)
         ) if kind == observed_kind && id == observed_id => {
             state.raise_to(&format!("{kind}|{id}"), *value);
         }
+        (
+            Task::BlockBreak { block, .. },
+            QuestEvent::BlockBreak {
+                block: observed,
+                count,
+            },
+        ) if block == observed => {
+            state.add(&block.to_string(), *count);
+        }
+        (
+            Task::InteractItem { item, .. },
+            QuestEvent::InteractItem {
+                item: observed,
+                count,
+            },
+        ) if item == observed => {
+            state.add(&item.to_string(), *count);
+        }
+        (
+            Task::InteractEntity { entity, .. },
+            QuestEvent::InteractEntity {
+                entity: observed,
+                count,
+            },
+        ) if entity == observed => {
+            state.add(&entity.to_string(), *count);
+        }
+        (
+            Task::Meeting { entity, .. },
+            QuestEvent::Meet {
+                entity: observed,
+                count,
+            },
+        ) if entity == observed => {
+            state.add(&entity.to_string(), *count);
+        }
+        (
+            Task::Fluid { fluid, .. },
+            QuestEvent::Fluid {
+                fluid: observed,
+                amount,
+            },
+        ) if fluid == observed => {
+            state.add(&fluid.to_string(), *amount);
+        }
+        (
+            Task::Experience {
+                levels: is_levels, ..
+            },
+            QuestEvent::Experience { amount, levels },
+        ) if is_levels == levels => {
+            state.add(experience_key(*levels), *amount);
+        }
         _ => {}
     }
 }
@@ -665,22 +1202,168 @@ pub fn task_satisfied(task: &Task, state: &TaskProgress, position: Option<&Posit
             .iter()
             .all(|required| state.count(&required.item.to_string()) >= required.count.get()),
         Task::Tag { tag, count, .. } => state.count(&tag.to_string()) >= count.get(),
-        Task::Crafting { item, count } => state.count(&item.to_string()) >= count.get(),
-        Task::Advancement { .. } | Task::Checkbox { .. } => state.done,
+        Task::Crafting { items } => items
+            .iter()
+            .all(|required| state.count(&required.item.to_string()) >= required.count.get()),
+        Task::Advancement { .. } | Task::Checkbox { .. } | Task::Trigger { .. } => state.done,
+        Task::Unknown { .. } => state.done,
         Task::Kill { entity, count } => state.count(&entity.to_string()) >= count.get(),
         Task::Stat { kind, id, count } => state.count(&format!("{kind}|{id}")) >= count.get(),
         Task::Location {
             dimension,
             biome,
             bounds,
+            range,
+            structure,
         } => position.is_some_and(|position| {
             &position.dimension == dimension
                 && biome
                     .as_ref()
                     .is_none_or(|biome| position.biome.as_ref() == Some(biome))
-                && bounds.is_none_or(|bounds| bounds.contains(position.block))
+                && structure
+                    .as_ref()
+                    .is_none_or(|structure| position.structure.as_ref() == Some(structure))
+                && bounds.is_none_or(|bounds| {
+                    bounds.contains(position.block)
+                        && range.is_none_or(|range| bounds.within(position.block, range))
+                })
         }),
+        Task::Experience { amount, levels, .. } => {
+            state.count(experience_key(*levels)) >= amount.get()
+        }
+        Task::BlockBreak { block, count } => state.count(&block.to_string()) >= count.get(),
+        Task::Meeting { entity, count, .. } => state.count(&entity.to_string()) >= count.get(),
+        Task::Fluid { fluid, amount, .. } => state.count(&fluid.to_string()) >= amount.get(),
+        Task::InteractItem { item, count } => state.count(&item.to_string()) >= count.get(),
+        Task::InteractEntity { entity, count } => state.count(&entity.to_string()) >= count.get(),
     }
+}
+
+/// How far one task has progressed, from 0 to 100.
+pub fn task_percent(task: &Task, state: &TaskProgress, position: Option<&Position>) -> u8 {
+    if task_satisfied(task, state, position) {
+        return 100;
+    }
+    let (current, required) = task_progress(task, state);
+    if required == 0 {
+        return 0;
+    }
+    ((u64::from(current) * 100) / u64::from(required)).min(100) as u8
+}
+
+/// The `(current, required)` counters a task shows.
+pub fn task_progress(task: &Task, state: &TaskProgress) -> (u32, u32) {
+    match task {
+        Task::Retrieval { items, .. } | Task::Crafting { items } => {
+            let current = items
+                .iter()
+                .map(|item| state.count(&item.item.to_string()).min(item.count.get()))
+                .sum();
+            let required = items.iter().map(|item| item.count.get()).sum();
+            (current, required)
+        }
+        Task::Tag { tag, count, .. } => (state.count(&tag.to_string()), count.get()),
+        Task::Kill { entity, count } => (state.count(&entity.to_string()), count.get()),
+        Task::Stat { kind, id, count } => (state.count(&format!("{kind}|{id}")), count.get()),
+        Task::Experience { amount, levels, .. } => {
+            (state.count(experience_key(*levels)), amount.get())
+        }
+        Task::BlockBreak { block, count } => (state.count(&block.to_string()), count.get()),
+        Task::Meeting { entity, count, .. } => (state.count(&entity.to_string()), count.get()),
+        Task::Fluid { fluid, amount, .. } => (state.count(&fluid.to_string()), amount.get()),
+        Task::InteractItem { item, count } => (state.count(&item.to_string()), count.get()),
+        Task::InteractEntity { entity, count } => (state.count(&entity.to_string()), count.get()),
+        Task::Advancement { .. }
+        | Task::Location { .. }
+        | Task::Checkbox { .. }
+        | Task::Trigger { .. }
+        | Task::Unknown { .. } => (u32::from(state.done), 1),
+    }
+}
+
+fn fill_counters(task: &Task, state: &mut TaskProgress) {
+    match task {
+        Task::Retrieval { items, .. } | Task::Crafting { items } => {
+            for item in items {
+                state.raise_to(&item.item.to_string(), item.count.get());
+            }
+        }
+        Task::Tag { tag, count, .. } => state.raise_to(&tag.to_string(), count.get()),
+        Task::Kill { entity, count } => state.raise_to(&entity.to_string(), count.get()),
+        Task::Stat { kind, id, count } => {
+            state.raise_to(&format!("{kind}|{id}"), count.get());
+        }
+        Task::Experience { amount, levels, .. } => {
+            state.raise_to(experience_key(*levels), amount.get());
+        }
+        Task::BlockBreak { block, count } => state.raise_to(&block.to_string(), count.get()),
+        Task::Meeting { entity, count, .. } => state.raise_to(&entity.to_string(), count.get()),
+        Task::Fluid { fluid, amount, .. } => state.raise_to(&fluid.to_string(), amount.get()),
+        Task::InteractItem { item, count } => state.raise_to(&item.to_string(), count.get()),
+        Task::InteractEntity { entity, count } => {
+            state.raise_to(&entity.to_string(), count.get());
+        }
+        _ => {}
+    }
+}
+
+/// Replace `VAR_NAME` and `{VAR_NAME}` placeholders in a command reward.
+///
+/// Only names the host supplied are substituted; an unknown placeholder is
+/// left verbatim so a typo is visible rather than silently becoming empty.
+pub fn substitute_command(command: &str, variables: &BTreeMap<String, String>) -> String {
+    let mut output = String::with_capacity(command.len());
+    let bytes = command.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'{'
+            && let Some(end) = command[index + 1..].find('}')
+        {
+            let name = &command[index + 1..index + 1 + end];
+            if let Some(value) = variables.get(name) {
+                output.push_str(value);
+                index += end + 2;
+                continue;
+            }
+        }
+        if bytes[index].is_ascii_uppercase() {
+            let start = index;
+            let mut end = index;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_uppercase()
+                    || bytes[end].is_ascii_digit()
+                    || bytes[end] == b'_')
+            {
+                end += 1;
+            }
+            let name = &command[start..end];
+            if end > start && variables.contains_key(name) {
+                output.push_str(&variables[name]);
+            } else {
+                output.push_str(name);
+            }
+            index = end;
+            continue;
+        }
+        let character = command[index..].chars().next().unwrap_or('\0');
+        output.push(character);
+        index += character.len_utf8();
+    }
+    output
+}
+
+/// A default repeat policy helper used by importers and tests.
+pub fn repeat_policy(seconds: u64, relative: bool, cap: Option<NonZeroU32>) -> RepeatPolicy {
+    RepeatPolicy {
+        cooldown_seconds: seconds,
+        relative,
+        max_repeats: cap,
+    }
+}
+
+/// A task's bounds helper shared by import and UI.
+pub fn location_center(bounds: &Bounds3i) -> [i32; 3] {
+    bounds.center()
 }
 
 /// A small in-memory [`ClaimHost`] used by tests and headless tools.
@@ -695,12 +1378,18 @@ pub mod testing {
         pub items: BTreeMap<String, u32>,
         /// Total item capacity.
         pub capacity: u32,
-        /// Experience points awarded.
+        /// Experience points held/awarded, depending on the test.
         pub experience: u32,
-        /// Experience levels awarded.
+        /// Experience levels held/awarded.
         pub levels: u32,
         /// Quests unlocked directly.
         pub unlocked: BTreeSet<QuestId>,
+        /// Loot tables this host can resolve.
+        pub loot: BTreeMap<String, Vec<ItemStackSpec>>,
+        /// Scoreboard updates applied.
+        pub scoreboard: BTreeMap<String, i32>,
+        /// Command variables.
+        pub variables: BTreeMap<String, String>,
     }
 
     impl FakeHost {
@@ -772,6 +1461,46 @@ pub mod testing {
         fn unlock_quest(&mut self, quest: &QuestId) {
             self.unlocked.insert(quest.clone());
         }
+
+        fn experience(&self) -> (u32, u32) {
+            (self.experience, self.levels)
+        }
+
+        fn take_experience(&mut self, amount: NonZeroU32, levels: bool) -> Result<(), EngineError> {
+            if levels {
+                if self.levels < amount.get() {
+                    return Err(EngineError::InsufficientExperience);
+                }
+                self.levels -= amount.get();
+            } else {
+                if self.experience < amount.get() {
+                    return Err(EngineError::InsufficientExperience);
+                }
+                self.experience -= amount.get();
+            }
+            Ok(())
+        }
+
+        fn resolve_loot(
+            &self,
+            table: &ResourceId,
+            rolls: NonZeroU32,
+        ) -> Option<Vec<ItemStackSpec>> {
+            let base = self.loot.get(&table.to_string())?;
+            let mut stacks = Vec::new();
+            for _ in 0..rolls.get() {
+                stacks.extend(base.iter().cloned());
+            }
+            Some(stacks)
+        }
+
+        fn set_scoreboard(&mut self, objective: &str, score: i32) {
+            self.scoreboard.insert(objective.to_owned(), score);
+        }
+
+        fn command_variables(&self) -> BTreeMap<String, String> {
+            self.variables.clone()
+        }
     }
 }
 
@@ -822,5 +1551,60 @@ mod tests {
             engine.claim(&mut progress, &mut host, &id, None),
             Err(EngineError::AlreadyClaimed { quest: id })
         );
+    }
+
+    #[test]
+    fn detect_only_scans_tasks_that_opt_in() {
+        let quest = Quest::new(QuestId::new("a").unwrap(), "A").task(Task::Retrieval {
+            items: vec![crate::model::ItemRequirement::new(
+                ResourceId::new("minecraft:stone").unwrap(),
+                nz(1),
+            )],
+            consume: false,
+            ignore_nbt: true,
+            partial_match: false,
+            detect: false,
+        });
+        let engine = Engine::new(Arc::new(
+            QuestBook::new([Chapter::new(ChapterId::new("one").unwrap(), "One").quest(quest)])
+                .unwrap(),
+        ));
+        let mut progress = Progress::new();
+        let mut host = testing::FakeHost::with_capacity(8);
+        host.put("minecraft:stone", 1);
+        let _ = engine
+            .detect(&mut progress, &host, &QuestId::new("a").unwrap(), None, 0)
+            .unwrap();
+        assert_eq!(
+            progress.status(&QuestId::new("a").unwrap()),
+            QuestStatus::Unlocked
+        );
+    }
+
+    #[test]
+    fn command_substitution_only_replaces_known_names() {
+        let variables = BTreeMap::from([
+            ("PLAYER".to_owned(), "alice".to_owned()),
+            ("QUEST".to_owned(), "1steel".to_owned()),
+        ]);
+        assert_eq!(
+            substitute_command("give {PLAYER} diamond; say PLAYER done QUEST", &variables),
+            "give alice diamond; say alice done 1steel"
+        );
+        assert_eq!(substitute_command("say UNKNOWN", &variables), "say UNKNOWN");
+    }
+
+    #[test]
+    fn task_percent_is_bounded() {
+        let task = Task::Kill {
+            entity: ResourceId::new("minecraft:zombie").unwrap(),
+            count: nz(3),
+        };
+        let mut state = TaskProgress::default();
+        assert_eq!(task_percent(&task, &state, None), 0);
+        state.add("minecraft:zombie", 1);
+        assert_eq!(task_percent(&task, &state, None), 33);
+        state.add("minecraft:zombie", 2);
+        assert_eq!(task_percent(&task, &state, None), 100);
     }
 }

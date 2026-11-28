@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use crate::id::{PlayerId, QuestId};
+use crate::id::{ChapterId, PlayerId, QuestId};
 use crate::net::PartyAction;
 use crate::party::RewardPolicy;
 
@@ -24,10 +24,13 @@ pub enum Command {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UserCommand {
-    /// A party action.
-    Party(PartyAction),
-    /// Every quest the player can see, with its status.
-    List,
+    /// Every visible quest, optionally narrowed to a chapter.
+    List {
+        /// The chapter, or every chapter when absent.
+        chapter: Option<ChapterId>,
+    },
+    /// The chapter list with done / total counts.
+    Chapters,
     /// One quest's status, or the player's summary when absent.
     Status {
         /// The quest, or every chapter when absent.
@@ -40,6 +43,22 @@ pub enum UserCommand {
         /// Which choice reward to take, when the quest offers one.
         choice: Option<usize>,
     },
+    /// Take every eligible reward.
+    ClaimAll,
+    /// Scan the inventory for one quest, or every visible quest.
+    Detect {
+        /// The quest, or all.
+        quest: Option<QuestId>,
+    },
+    /// Tick a checkbox task.
+    Check {
+        /// The quest.
+        quest: QuestId,
+        /// The task index, or the first checkbox when absent.
+        task: Option<u32>,
+    },
+    /// A party action.
+    Party(PartyAction),
 }
 
 /// An operator command.
@@ -62,11 +81,22 @@ pub enum AdminCommand {
         /// The quest, or all when absent.
         quest: Option<QuestId>,
     },
+    /// Allow a claimed quest to be claimed again.
+    ClaimReset {
+        /// The player.
+        player: PlayerId,
+        /// The quest.
+        quest: QuestId,
+    },
     /// Import a GTNH `DefaultQuests.json`.
     ImportGtnh {
         /// The path the server reads.
         path: String,
     },
+    /// List every party.
+    PartyList,
+    /// Print quick book statistics.
+    DebugBook,
 }
 
 impl Command {
@@ -109,6 +139,11 @@ pub enum CommandError {
         /// The value seen.
         value: String,
     },
+    /// The line has more arguments than the subcommand takes.
+    TrailingArguments {
+        /// The first extra word.
+        value: String,
+    },
 }
 
 impl fmt::Display for CommandError {
@@ -122,6 +157,7 @@ impl fmt::Display for CommandError {
                 write!(f, "invalid `{name}` value `{value}`")
             }
             Self::UnsafePath { value } => write!(f, "unsafe path `{value}`"),
+            Self::TrailingArguments { value } => write!(f, "unexpected argument `{value}`"),
         }
     }
 }
@@ -146,20 +182,16 @@ pub fn parse(input: &str) -> Result<Command, CommandError> {
 fn parse_user<'a>(words: &mut impl Iterator<Item = &'a str>) -> Result<Command, CommandError> {
     match words.next() {
         Some("party") => Ok(Command::User(UserCommand::Party(parse_party(words)?))),
-        Some("list") => Ok(Command::User(UserCommand::List)),
+        Some("list") => {
+            let chapter = words.next().map(chapter).transpose()?;
+            Ok(Command::User(UserCommand::List { chapter }))
+        }
+        Some("chapters") => Ok(Command::User(UserCommand::Chapters)),
         Some("status") => Ok(Command::User(UserCommand::Status {
-            quest: words
-                .next()
-                .map(|value| {
-                    QuestId::new(value).map_err(|_| CommandError::InvalidArgument {
-                        name: "quest",
-                        value: value.to_owned(),
-                    })
-                })
-                .transpose()?,
+            quest: words.next().map(quest).transpose()?,
         })),
         Some("claim") => {
-            let quest = quest(words, "quest")?;
+            let quest = quest_value(words, "quest")?;
             let choice = words
                 .next()
                 .map(|value| {
@@ -172,6 +204,25 @@ fn parse_user<'a>(words: &mut impl Iterator<Item = &'a str>) -> Result<Command, 
                 })
                 .transpose()?;
             Ok(Command::User(UserCommand::Claim { quest, choice }))
+        }
+        Some("claimall") => Ok(Command::User(UserCommand::ClaimAll)),
+        Some("detect") => Ok(Command::User(UserCommand::Detect {
+            quest: words.next().map(quest).transpose()?,
+        })),
+        Some("check") => {
+            let quest = quest_value(words, "quest")?;
+            let task = words
+                .next()
+                .map(|value| {
+                    value
+                        .parse::<u32>()
+                        .map_err(|_| CommandError::InvalidArgument {
+                            name: "task",
+                            value: value.to_owned(),
+                        })
+                })
+                .transpose()?;
+            Ok(Command::User(UserCommand::Check { quest, task }))
         }
         Some(other) => Err(CommandError::UnknownSubcommand {
             name: other.to_owned(),
@@ -208,11 +259,29 @@ fn parse_party<'a>(words: &mut impl Iterator<Item = &'a str>) -> Result<PartyAct
             })?;
             Ok(PartyAction::Join { party })
         }
+        Some("accept") => Ok(PartyAction::Accept),
+        Some("decline") => {
+            let value = words
+                .next()
+                .ok_or(CommandError::MissingArgument { name: "party" })?;
+            let party = value.parse().map_err(|_| CommandError::InvalidArgument {
+                name: "party",
+                value: value.to_owned(),
+            })?;
+            Ok(PartyAction::Decline { party })
+        }
         Some("leave") => Ok(PartyAction::Leave),
         Some("kick") => Ok(PartyAction::Kick {
             player: player(words, "player")?,
         }),
         Some("info") => Ok(PartyAction::Info),
+        Some("rename") => Ok(PartyAction::Rename {
+            name: words.collect::<Vec<_>>().join(" "),
+        }),
+        Some("transfer") => Ok(PartyAction::Transfer {
+            player: player(words, "player")?,
+        }),
+        Some("disband") => Ok(PartyAction::Disband),
         Some(other) => Err(CommandError::UnknownSubcommand {
             name: other.to_owned(),
         }),
@@ -225,42 +294,53 @@ fn parse_admin<'a>(words: &mut impl Iterator<Item = &'a str>) -> Result<Command,
         Some("reload") => Ok(Command::Admin(AdminCommand::Reload)),
         Some("complete") => Ok(Command::Admin(AdminCommand::Complete {
             player: player(words, "player")?,
-            quest: quest(words, "quest")?,
+            quest: quest_value(words, "quest")?,
         })),
-        Some("reset") => Ok(Command::Admin(AdminCommand::Reset {
+        Some("reset") => {
+            let player = player(words, "player")?;
+            let quest = match words.next() {
+                None | Some("all") => None,
+                Some(value) => Some(quest(value)?),
+            };
+            Ok(Command::Admin(AdminCommand::Reset { player, quest }))
+        }
+        Some("claim_reset") => Ok(Command::Admin(AdminCommand::ClaimReset {
             player: player(words, "player")?,
-            quest: words
-                .next()
-                .map(|value| {
-                    QuestId::new(value).map_err(|_| CommandError::InvalidArgument {
-                        name: "quest",
-                        value: value.to_owned(),
-                    })
-                })
-                .transpose()?,
+            quest: quest_value(words, "quest")?,
         })),
         Some("import_gtnh") => {
             let path = words
                 .next()
                 .ok_or(CommandError::MissingArgument { name: "path" })?;
-            if path.starts_with('/')
-                || path.contains("..")
-                || path.contains('\\')
-                || path.is_empty()
-            {
-                return Err(CommandError::UnsafePath {
-                    value: path.to_owned(),
-                });
-            }
+            safe_relative(path)?;
             Ok(Command::Admin(AdminCommand::ImportGtnh {
                 path: path.to_owned(),
             }))
         }
+        Some("party_list") => Ok(Command::Admin(AdminCommand::PartyList)),
+        Some("debug_book") => Ok(Command::Admin(AdminCommand::DebugBook)),
         Some(other) => Err(CommandError::UnknownSubcommand {
             name: other.to_owned(),
         }),
         None => Err(CommandError::MissingArgument { name: "action" }),
     }
+}
+
+/// Refuse a path that is absolute, escapes, or uses a Windows separator.
+pub fn safe_relative(path: &str) -> Result<(), CommandError> {
+    let unsafe_path = path.is_empty()
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path
+            .split('/')
+            .any(|segment| segment == ".." || segment.is_empty())
+        || path.starts_with('~');
+    if unsafe_path {
+        return Err(CommandError::UnsafePath {
+            value: path.to_owned(),
+        });
+    }
+    Ok(())
 }
 
 fn player<'a>(
@@ -274,13 +354,24 @@ fn player<'a>(
     })
 }
 
-fn quest<'a>(
+fn quest_value<'a>(
     words: &mut impl Iterator<Item = &'a str>,
     name: &'static str,
 ) -> Result<QuestId, CommandError> {
     let value = words.next().ok_or(CommandError::MissingArgument { name })?;
+    quest(value)
+}
+
+fn quest(value: &str) -> Result<QuestId, CommandError> {
     QuestId::new(value).map_err(|_| CommandError::InvalidArgument {
-        name,
+        name: "quest",
+        value: value.to_owned(),
+    })
+}
+
+fn chapter(value: &str) -> Result<ChapterId, CommandError> {
+    ChapterId::new(value).map_err(|_| CommandError::InvalidArgument {
+        name: "chapter",
         value: value.to_owned(),
     })
 }
@@ -303,6 +394,12 @@ mod tests {
                 player: PlayerId::new("bob").unwrap()
             }))
         );
+        assert_eq!(
+            parse("/bq_user party rename Steel Team").unwrap(),
+            Command::User(UserCommand::Party(PartyAction::Rename {
+                name: "Steel Team".to_owned()
+            }))
+        );
         assert!(!parse("/bq_user party info").unwrap().requires_op());
     }
 
@@ -310,11 +407,17 @@ mod tests {
     fn user_list_status_and_claim_parse() {
         assert_eq!(
             parse("/bq_user list").unwrap(),
-            Command::User(UserCommand::List)
+            Command::User(UserCommand::List { chapter: None })
         );
         assert_eq!(
-            parse("/bq_user status").unwrap(),
-            Command::User(UserCommand::Status { quest: None })
+            parse("/bq_user list start").unwrap(),
+            Command::User(UserCommand::List {
+                chapter: Some(ChapterId::new("start").unwrap())
+            })
+        );
+        assert_eq!(
+            parse("/bq_user chapters").unwrap(),
+            Command::User(UserCommand::Chapters)
         );
         assert_eq!(
             parse("/bq_user status 1steel").unwrap(),
@@ -323,17 +426,25 @@ mod tests {
             })
         );
         assert_eq!(
-            parse("/bq_user claim 1steel").unwrap(),
-            Command::User(UserCommand::Claim {
-                quest: QuestId::new("1steel").unwrap(),
-                choice: None
-            })
-        );
-        assert_eq!(
             parse("/bq_user claim 1steel 2").unwrap(),
             Command::User(UserCommand::Claim {
                 quest: QuestId::new("1steel").unwrap(),
                 choice: Some(2)
+            })
+        );
+        assert_eq!(
+            parse("/bq_user claimall").unwrap(),
+            Command::User(UserCommand::ClaimAll)
+        );
+        assert_eq!(
+            parse("/bq_user detect").unwrap(),
+            Command::User(UserCommand::Detect { quest: None })
+        );
+        assert_eq!(
+            parse("/bq_user check a 1").unwrap(),
+            Command::User(UserCommand::Check {
+                quest: QuestId::new("a").unwrap(),
+                task: Some(1)
             })
         );
         assert!(matches!(
@@ -354,11 +465,22 @@ mod tests {
             })
         );
         assert_eq!(
-            parse("/bq_admin reset alice").unwrap(),
+            parse("/bq_admin reset alice all").unwrap(),
             Command::Admin(AdminCommand::Reset {
                 player: PlayerId::new("alice").unwrap(),
                 quest: None
             })
+        );
+        assert_eq!(
+            parse("/bq_admin claim_reset alice 1steel").unwrap(),
+            Command::Admin(AdminCommand::ClaimReset {
+                player: PlayerId::new("alice").unwrap(),
+                quest: QuestId::new("1steel").unwrap()
+            })
+        );
+        assert_eq!(
+            parse("/bq_admin debug_book").unwrap(),
+            Command::Admin(AdminCommand::DebugBook)
         );
     }
 
@@ -383,5 +505,7 @@ mod tests {
             parse("/bq_admin import_gtnh /etc/passwd"),
             Err(CommandError::UnsafePath { .. })
         ));
+        assert!(safe_relative("sub/dir/DefaultQuests.json").is_ok());
+        assert!(safe_relative("a//b").is_err());
     }
 }
