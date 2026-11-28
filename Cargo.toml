@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["core"]
-exclude = ["mod"]
+exclude = ["mod", "dist"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,7 +11,7 @@ license = "MIT"
 repository = "https://github.com/darkliro/better-questing"
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 
 [workspace.lints.clippy]
 all = "warn"

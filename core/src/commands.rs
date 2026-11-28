@@ -26,6 +26,20 @@ pub enum Command {
 pub enum UserCommand {
     /// A party action.
     Party(PartyAction),
+    /// Every quest the player can see, with its status.
+    List,
+    /// One quest's status, or the player's summary when absent.
+    Status {
+        /// The quest, or every chapter when absent.
+        quest: Option<QuestId>,
+    },
+    /// Take a completed quest's rewards.
+    Claim {
+        /// The quest.
+        quest: QuestId,
+        /// Which choice reward to take, when the quest offers one.
+        choice: Option<usize>,
+    },
 }
 
 /// An operator command.
@@ -132,10 +146,37 @@ pub fn parse(input: &str) -> Result<Command, CommandError> {
 fn parse_user<'a>(words: &mut impl Iterator<Item = &'a str>) -> Result<Command, CommandError> {
     match words.next() {
         Some("party") => Ok(Command::User(UserCommand::Party(parse_party(words)?))),
+        Some("list") => Ok(Command::User(UserCommand::List)),
+        Some("status") => Ok(Command::User(UserCommand::Status {
+            quest: words
+                .next()
+                .map(|value| {
+                    QuestId::new(value).map_err(|_| CommandError::InvalidArgument {
+                        name: "quest",
+                        value: value.to_owned(),
+                    })
+                })
+                .transpose()?,
+        })),
+        Some("claim") => {
+            let quest = quest(words, "quest")?;
+            let choice = words
+                .next()
+                .map(|value| {
+                    value
+                        .parse::<usize>()
+                        .map_err(|_| CommandError::InvalidArgument {
+                            name: "choice",
+                            value: value.to_owned(),
+                        })
+                })
+                .transpose()?;
+            Ok(Command::User(UserCommand::Claim { quest, choice }))
+        }
         Some(other) => Err(CommandError::UnknownSubcommand {
             name: other.to_owned(),
         }),
-        None => Err(CommandError::MissingArgument { name: "party" }),
+        None => Err(CommandError::MissingArgument { name: "action" }),
     }
 }
 
@@ -263,6 +304,42 @@ mod tests {
             }))
         );
         assert!(!parse("/bq_user party info").unwrap().requires_op());
+    }
+
+    #[test]
+    fn user_list_status_and_claim_parse() {
+        assert_eq!(
+            parse("/bq_user list").unwrap(),
+            Command::User(UserCommand::List)
+        );
+        assert_eq!(
+            parse("/bq_user status").unwrap(),
+            Command::User(UserCommand::Status { quest: None })
+        );
+        assert_eq!(
+            parse("/bq_user status 1steel").unwrap(),
+            Command::User(UserCommand::Status {
+                quest: Some(QuestId::new("1steel").unwrap())
+            })
+        );
+        assert_eq!(
+            parse("/bq_user claim 1steel").unwrap(),
+            Command::User(UserCommand::Claim {
+                quest: QuestId::new("1steel").unwrap(),
+                choice: None
+            })
+        );
+        assert_eq!(
+            parse("/bq_user claim 1steel 2").unwrap(),
+            Command::User(UserCommand::Claim {
+                quest: QuestId::new("1steel").unwrap(),
+                choice: Some(2)
+            })
+        );
+        assert!(matches!(
+            parse("/bq_user claim 1steel many"),
+            Err(CommandError::InvalidArgument { name: "choice", .. })
+        ));
     }
 
     #[test]

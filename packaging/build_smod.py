@@ -1,19 +1,25 @@
 #!/usr/bin/env python3
-"""Assemble and validate the BetterQuesting `.smod` source package.
+"""Assemble the native `BetterQuesting` project and optionally build its `.smod`.
 
-The core crate is the tested artefact. This script copies its modules beside a
-thin `native.rs` adapter and the manifest/assets into one zip. It validates the
-package rules that do not need a game SDK: safe paths, one entry per path, a
-legal id/version/licence, and the files a native package requires.
+The core crate is the tested artefact. This script materialises one native package
+project under `dist/`: the core's modules become the package source, `mod/native.rs`
+is its `native` module, and the manifest/assets are copied in. `--build` then runs
+`cargo sunrise-mod build` in that project, which fetches the pinned SDK and packs the
+real package.
+
+Without `--build` the script still validates everything that needs no game SDK: safe
+paths, one entry per path, a legal id/version/licence, and the files a native package
+requires.
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import re
 import shutil
+import subprocess
 import sys
-import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -62,6 +68,35 @@ def read_manifest() -> dict:
     return manifest
 
 
+TEST_MODULE = "\n#[cfg(test)]\nmod tests {"
+
+
+def without_tests(text: str, module: str) -> str:
+    """Drop a core module's trailing `#[cfg(test)] mod tests`.
+
+    The core's tests run in its own workspace, where dev-dependencies such as
+    `sunnyquests` exist. A package refuses path dependencies and cannot resolve
+    them, so the shipped source keeps only production code.
+    """
+    position = text.find(TEST_MODULE)
+    if position < 0:
+        return text
+    if text.find(TEST_MODULE, position + 1) >= 0:
+        fail(f"{module} has more than one test module")
+    kept = text[:position].rstrip() + "\n"
+    if kept.count("{") != kept.count("}"):
+        fail(f"{module}'s test module does not close the file")
+    depth = 0
+    for character in text[position + len(TEST_MODULE) - 1 :]:
+        depth += character == "{"
+        depth -= character == "}"
+        if depth < 0:
+            fail(f"{module}'s test module has an unbalanced brace")
+    if depth != 0 or not text.rstrip().endswith("}"):
+        fail(f"{module}'s test module does not end the file")
+    return kept
+
+
 def assemble(manifest: dict, staging: Path) -> None:
     if staging.exists():
         shutil.rmtree(staging)
@@ -69,10 +104,11 @@ def assemble(manifest: dict, staging: Path) -> None:
     (staging / "assets" / manifest["id"] / "lang").mkdir(parents=True)
 
     for module in MODULES:
-        shutil.copy2(CORE / module, staging / "src" / module)
+        source = (CORE / module).read_text()
+        (staging / "src" / module).write_text(without_tests(source, module))
     # The core's own lib.rs is the module root; the adapter is one more module.
-    lib = (CORE / "lib.rs").read_text()
-    (staging / "src" / "lib.rs").write_text(lib + "\npub mod native;\n")
+    lib = without_tests((CORE / "lib.rs").read_text(), "lib.rs")
+    (staging / "src" / "lib.rs").write_text(lib + "\npub mod native;\npub use native::hooks;\n")
     shutil.copy2(MOD / "native.rs", staging / "src" / "native.rs")
 
     shutil.copy2(MOD / "sunrise-mod.toml", staging / "sunrise-mod.toml")
@@ -107,27 +143,36 @@ def validate_tree(staging: Path) -> list[Path]:
     return files
 
 
-def write_zip(files: list[Path], staging: Path, archive: Path) -> None:
-    archive.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as package:
-        for path in files:
-            relative = path.relative_to(staging).as_posix()
-            info = zipfile.ZipInfo(relative, date_time=(2026, 1, 1, 0, 0, 0))
-            info.compress_type = zipfile.ZIP_DEFLATED
-            info.external_attr = 0o644 << 16
-            package.writestr(info, path.read_bytes())
+def build(staging: Path) -> Path | None:
+    if shutil.which("cargo-sunrise-mod") is None:
+        fail("cargo-sunrise-mod is not on PATH")
+    subprocess.run(["cargo", "sunrise-mod", "build"], cwd=staging, check=True)
+    packages = sorted((staging / "target" / "sunrise-mod").glob("*.smod"))
+    if not packages:
+        fail("cargo sunrise-mod build produced no .smod")
+    return packages[-1]
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--build",
+        action="store_true",
+        help="run `cargo sunrise-mod build` in the assembled native project",
+    )
+    args = parser.parse_args()
+
     manifest = read_manifest()
     version = manifest["version"]
     staging = DIST / f"better_questing-{version}"
-    archive = DIST / f"better_questing-{version}.smod"
     assemble(manifest, staging)
     files = validate_tree(staging)
-    write_zip(files, staging, archive)
-    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    print(f"{archive} ({len(files)} files, sha256 {digest})")
+    digest = hashlib.sha256((staging / "src" / "native.rs").read_bytes()).hexdigest()
+    print(f"{staging} ({len(files)} files, native.rs sha256 {digest})")
+    if args.build:
+        package = build(staging)
+        if package is not None:
+            print(f"{package} ({package.stat().st_size} bytes)")
 
 
 if __name__ == "__main__":

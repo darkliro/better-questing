@@ -18,7 +18,7 @@
 //! oracle in tests only. Sunrise's `mod_api` stays free of quest-specific types
 //! (the outcome recorded on sunrise-org/sunrise#7171).
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod commands;
 pub mod engine;

@@ -1,14 +1,16 @@
 # BetterQuesting for Sunrise (clean-room, MIT)
 
 A BetterQuesting port for [Sunrise](https://playsunrise.net/docs/modding), split
-into a **pure, fully tested core** and a **thin native adapter** that is not yet
-compiled against an SDK. The core is host-agnostic: no game dependency, no GPU,
-no clock.
+into a **pure, fully tested core** and a **thin native adapter** compiled against
+the pinned Sunrise mod SDK. The core is host-agnostic: no game dependency, no
+GPU, no clock.
 
 > Status, honestly: the model, importer, engine, parties, storage, protocol,
-> commands and view model are complete and pass 52 headless tests. The native
-> `mod/` adapter is a scaffold: this environment has no `cargo sunrise-mod` tool
-> and no pinned SDK, so the game bindings have not been compiled. See
+> commands and view model are complete and pass 53 headless tests. The native
+> `mod/` adapter registers attachments, commands and the event hooks and builds
+> a real `.smod` against SDK `ba1f24e` (`native-contract 2`). The interactive
+> book screen is isolated behind `native::screen::QuestScreen` and waits on
+> upstream list/clipping widgets. See
 > [What is and is not done](#what-is-and-is-not-done).
 
 ## Layout
@@ -26,8 +28,10 @@ core/                 MIT crate, the whole tested implementation
   src/commands.rs     `/bq_user` and `/bq_admin` parsing
   src/ui.rs           BookViewModel, camera, hit-testing, detail panel
   tests/flow.rs       end-to-end headless scenarios
-mod/                  `.smod` manifest, assets and the adapter scaffold
-packaging/            deterministic `.smod` assembler and path validator
+mod/                  manifest, assets and the real `mod_api` adapter
+  native.rs           hooks, commands, attachments, claims, screen boundary
+  sunrise-mod.toml    package id, version, licence and pinned SDK commit
+packaging/            native-project assembler and package validator
 ```
 
 ## Guarantees
@@ -53,6 +57,9 @@ packaging/            deterministic `.smod` assembler and path validator
 ## Commands
 
 ```text
+/bq_user list
+/bq_user status [quest]
+/bq_user claim <quest> [choice]
 /bq_user party <create [perplayer|sharedonce]|invite <player>|join <party>|leave|kick <player>|info>
 /bq_admin reload
 /bq_admin complete <player> <quest>
@@ -98,14 +105,20 @@ gets an explicit review checkbox so the book stays valid and visible.
 | Advancements | DISPONIBLE | `crates/sunrise-mod-vocab/src/hooks/player_advancement_progress.rs` | `Task::Advancement` |
 | Crafting | DISPONIBLE | `crates/sunrise-mod-vocab/src/hooks/item_crafted.rs` | `Task::Crafting` |
 | Kill | DISPONIBLE | `crates/sunrise-mod-vocab/src/hooks/living_death.rs` | `Task::Kill` |
-| Inventory pickup | PARTIEL | `hooks/inventory_move_item.rs`, `hooks/inventory_tick.rs` | Diff on a throttled tick |
-| **Custom screen + mouse** | **MANQUANT** | `client/gui_layers.rs:7` is HUD-only | The book screen itself |
+| Inventory pickup | DISPONIBLE | `crates/sunrise-mod-vocab/src/hooks/item_picked_up_post.rs` | `Task::Retrieval` pickups |
+| Custom screen + input | DISPONIBLE | `ClientHost::mod_screen_open`, `ScreenOpening::ModScreen`, `ScreenWidget` | The book screen host |
+| **Scrolling list + clipping** | **MANQUANT** | sunrise-org/sunrise#5437, #1173 | Chapter/quest selection |
 
-The one genuine gap is a first-class custom **screen** (not a HUD layer) with
-mouse input and widgets. That is why G11 is `PARTIAL`. It is far larger than the
-"small generic primitive" bar (350 LOC) and is a core rendering/input feature,
-not a quest type, so this project does **not** open a Sunrise PR for it. The
-view model (`ui.rs`) is ready to paint once such a primitive exists.
+Custom screens, their mouse/key/char/scroll hooks and the `Button`, `TextField`,
+`TextEdit` and `ScreenWidget` primitives already exist on `sunrise/main`; the
+audit and its evidence are in
+[sunrise-org/sunrise#7115](https://github.com/sunrise-org/sunrise/issues/7115).
+What a quest book still lacks is a scrolling selection list with clipping
+([#5437](https://github.com/sunrise-org/sunrise/issues/5437),
+[#1173](https://github.com/sunrise-org/sunrise/issues/1173)), so G11 stays
+`PARTIAL`. The pure view model (`ui.rs`) and the `QuestScreen` boundary are ready
+to paint once those widgets land; until then the mod is fully playable by
+command.
 
 ## Build and test
 
@@ -117,14 +130,21 @@ cargo test --workspace --locked
 python3 packaging/build_smod.py
 ```
 
-The packager writes `dist/better_questing-0.1.0.smod` (source package) and
-validates package paths, id/version/licence and required files. Building the
-native code needs:
+The packager materialises `dist/better_questing-0.1.0/` as a native project and
+validates package paths, id/version/licence and required files. It strips the
+core's `#[cfg(test)]` modules, because a package refuses the path
+dev-dependencies (`SunnyQuests`) those tests use. To compile the real package:
 
 ```sh
-cargo sunrise-mod build   # fetches the pinned SDK into .sunrise/sdk/
-cargo sunrise-mod check target/sunrise-mod/better_questing.smod
+python3 packaging/build_smod.py
+cd dist/better_questing-0.1.0
+cargo sunrise-mod check      # fetches the pinned SDK into .sunrise/sdk/
+cargo sunrise-mod build      # writes target/sunrise-mod/better_questing.smod
 ```
+
+The tool is the signed `mod-tool` release; the manifest pins SDK commit
+`ba1f24e4ad41246b558230aa665539dc768b1287` (`native-contract 2`), the first build
+with the typed attachment API.
 
 ## Licensing note
 
@@ -136,14 +156,23 @@ of quest-specific types, per the outcome recorded on
 
 ## What is and is not done
 
-Done and tested: everything under `core/`.
+Done and tested: everything under `core/`, plus the native adapter compiled and
+packed into `better_questing.smod` against SDK `ba1f24e`.
 
-Not done, and blocked on the environment rather than on design:
+Done in `mod/native.rs`:
 
-1. **In-game bindings.** No `cargo sunrise-mod` and no pinned SDK here, so
-   `mod/native.rs` is an empty, documented `Hooks` impl. The adapter needs the
-   SDK to bind hooks, payloads, attachments and commands.
-2. **The book screen.** G11 lacks a custom-screen/input primitive; a HUD layer
-   cannot host the graph interaction.
-3. **A buildable `.smod`.** The archived package is a source package validated
-   for structure, not a compiled native module.
+1. **In-game bindings.** The `Hooks` impl registers the progress attachment,
+   loads the book at every command-tree rebuild (`/reload`), feeds pickups,
+   crafts, advancements and player kills to the engine, evaluates quests each
+   server tick and persists progress per player.
+2. **Commands.** `/bq_user` and `/bq_admin` run through the core parser, and
+   rewards are handed out through a real inventory/XP `ClaimHost`.
+3. **Parties.** The party manager is live behind `/bq_user party`.
+4. **A buildable `.smod`.** `cargo sunrise-mod check` and `build` both pass.
+
+Not done, and blocked upstream rather than on design:
+
+1. **The book screen.** Sunrise has custom screens and input, but the scrolling
+   list with clipping a quest book needs is tracked in sunrise-org/sunrise#5437
+   and #1173. The screen half is isolated behind `native::screen::QuestScreen`
+   so it can be mounted without touching the core when those land.
