@@ -1,0 +1,11 @@
+summary = "GTNH BetterQuesting for Sunrise: quests, tasks, rewards and parties"
+description = """
+A clean-room MIT BetterQuesting for Sunrise. It imports GTNH DefaultQuests.json books,
+validates the whole graph, runs every bq_standard task and reward, shares completion in
+parties, and ships a UI-ready projection layer so the quest screen is only a thin renderer.
+"""
+categories = ["utility", "adventure"]
+
+[[screenshots]]
+path = "page/screenshot.png"
+caption = "Quest book layout: chapters, graph nodes, prerequisites and the detail panel."

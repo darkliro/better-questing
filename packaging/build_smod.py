@@ -115,6 +115,12 @@ def assemble(manifest: dict, staging: Path) -> None:
     shutil.copy2(MOD / "Cargo.toml", staging / "Cargo.toml")
     shutil.copy2(ROOT / "README.md", staging / "README.md")
     shutil.copy2(ROOT / "LICENSE", staging / "LICENSE")
+    for optional in ("page.toml", "icon.png"):
+        source = MOD / optional
+        if source.is_file():
+            shutil.copy2(source, staging / optional)
+    if (MOD / "page").is_dir():
+        shutil.copytree(MOD / "page", staging / "page")
     for language in ("en_us.json", "fr_fr.json"):
         shutil.copy2(
             MOD / "assets" / manifest["id"] / "lang" / language,
