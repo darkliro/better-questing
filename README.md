@@ -130,14 +130,14 @@ cargo test --workspace --locked
 python3 packaging/build_smod.py
 ```
 
-The packager materialises `dist/better_questing-0.1.0/` as a native project and
+The packager materialises `dist/better_questing-0.1.1/` as a native project and
 validates package paths, id/version/licence and required files. It strips the
 core's `#[cfg(test)]` modules, because a package refuses the path
 dev-dependencies (`SunnyQuests`) those tests use. To compile the real package:
 
 ```sh
 python3 packaging/build_smod.py
-cd dist/better_questing-0.1.0
+cd dist/better_questing-0.1.1
 cargo sunrise-mod check      # fetches the pinned SDK into .sunrise/sdk/
 cargo sunrise-mod build      # writes target/sunrise-mod/better_questing.smod
 ```

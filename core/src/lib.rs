@@ -43,5 +43,36 @@ pub use model::{
 pub use party::{Party, PartyError, PartyId, PartyManager, RewardPolicy};
 pub use storage::{LoadedProgress, STATE_VERSION, StorageError, decode, encode};
 
+/// The book's resource location in the world's server data.
+///
+/// Resource locations are lowercase: an uppercase path makes
+/// `Identifier::parse` fail before the world-folder fallback is reached, so
+/// this stays lowercase while the on-disk GTNH name keeps its capitals.
+pub const BOOK_RESOURCE: &str = "better_questing:default_quests.json";
+
 /// The core's version, from Cargo.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::id::ResourceId;
+
+    #[test]
+    fn book_resource_is_a_legal_lowercase_location() {
+        assert_eq!(
+            ResourceId::new(BOOK_RESOURCE)
+                .map(|id| id.to_string())
+                .as_deref(),
+            Ok(BOOK_RESOURCE)
+        );
+        assert!(
+            !BOOK_RESOURCE.chars().any(|c| c.is_ascii_uppercase()),
+            "a resource location may not contain uppercase letters: {BOOK_RESOURCE}"
+        );
+        assert!(
+            BOOK_RESOURCE.contains(':'),
+            "a resource location needs a namespace"
+        );
+    }
+}

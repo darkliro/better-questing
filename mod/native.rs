@@ -53,7 +53,11 @@ const PROGRESS_ATTACHMENT: &str = "better_questing:progress";
 pub const BOOK_ID: &str = "gtnh";
 
 /// Where the book is read from: the world's datapack first, then the world folder.
-const BOOK_RESOURCE: &str = "better_questing:DefaultQuests.json";
+///
+/// Resource locations must be lowercase; the core's constant is the single
+/// source of truth and its workspace test parses it. `BOOK_FILE` keeps GTNH's
+/// capitalised filename for the on-disk fallback.
+const BOOK_RESOURCE: &str = crate::BOOK_RESOURCE;
 const BOOK_FILE: &str = "better_questing/DefaultQuests.json";
 
 /// The book loaded at the last command-tree rebuild (`/reload` included).
