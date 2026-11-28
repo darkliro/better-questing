@@ -1,0 +1,10 @@
+[package]
+name = "mod-better_questing"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# Fetched into `.sunrise/sdk/` by any `cargo sunrise-mod` command.
+sunrise-mod-api = { path = ".sunrise/sdk/api/crates/sunrise-mod-api" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -1,0 +1,22 @@
+{
+  "item.better_questing.quest_book": "Quest Book",
+  "command.better_questing.party.created": "Party created.",
+  "command.better_questing.party.invited": "Invited %s.",
+  "command.better_questing.party.joined": "Joined the party.",
+  "command.better_questing.party.left": "Left the party.",
+  "command.better_questing.party.kicked": "Removed %s from the party.",
+  "command.better_questing.quest.unlocked": "Quest unlocked: %s",
+  "command.better_questing.quest.completed": "Quest complete: %s",
+  "command.better_questing.claim.full": "Your inventory is full.",
+  "command.better_questing.claim.items": "You are missing the required items.",
+  "command.better_questing.claim.claimed": "Rewards claimed.",
+  "command.better_questing.import.done": "Imported %s chapters and %s quests.",
+  "gui.better_questing.title": "Quest Book",
+  "gui.better_questing.chapters": "Chapters",
+  "gui.better_questing.claim": "Claim",
+  "gui.better_questing.submit": "Submit",
+  "gui.better_questing.check": "Check",
+  "gui.better_questing.locked": "Locked",
+  "gui.better_questing.complete": "Complete",
+  "gui.better_questing.claimed": "Claimed"
+}

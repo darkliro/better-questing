@@ -1,0 +1,23 @@
+[package]
+name = "better_questing_core"
+description = "Pure, validated BetterQuesting model, engine and GTNH importer for Sunrise"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../README.md"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+[dev-dependencies]
+serde_json = "1"
+sunnyquests = { path = "../../sunnyquests" }
+
+[features]
+# Kept for downstream crates that want the fake host explicitly.
+testing = []
+
+[lints]
+workspace = true

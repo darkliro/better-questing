@@ -1,0 +1,22 @@
+{
+  "item.better_questing.quest_book": "Livre de quêtes",
+  "command.better_questing.party.created": "Groupe créé.",
+  "command.better_questing.party.invited": "%s a été invité.",
+  "command.better_questing.party.joined": "Vous avez rejoint le groupe.",
+  "command.better_questing.party.left": "Vous avez quitté le groupe.",
+  "command.better_questing.party.kicked": "%s a été exclu du groupe.",
+  "command.better_questing.quest.unlocked": "Quête débloquée : %s",
+  "command.better_questing.quest.completed": "Quête terminée : %s",
+  "command.better_questing.claim.full": "Votre inventaire est plein.",
+  "command.better_questing.claim.items": "Il vous manque les objets requis.",
+  "command.better_questing.claim.claimed": "Récompenses réclamées.",
+  "command.better_questing.import.done": "%s chapitres et %s quêtes importés.",
+  "gui.better_questing.title": "Livre de quêtes",
+  "gui.better_questing.chapters": "Chapitres",
+  "gui.better_questing.claim": "Réclamer",
+  "gui.better_questing.submit": "Valider",
+  "gui.better_questing.check": "Cocher",
+  "gui.better_questing.locked": "Verrouillée",
+  "gui.better_questing.complete": "Terminée",
+  "gui.better_questing.claimed": "Réclamée"
+}

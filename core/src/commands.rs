@@ -1,0 +1,310 @@
+//! Slash-command parsing.
+//!
+//! Parsing is pure: the native adapter checks the player's permission level
+//! before it dispatches an [`AdminCommand`]. A malformed command is refused
+//! with a named error, never ignored.
+
+use std::fmt;
+
+use crate::id::{PlayerId, QuestId};
+use crate::net::PartyAction;
+use crate::party::RewardPolicy;
+
+/// The player-facing command tree.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    /// `/bq_user ...`
+    User(UserCommand),
+    /// `/bq_admin ...`, operator only.
+    Admin(AdminCommand),
+}
+
+/// A player command.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UserCommand {
+    /// A party action.
+    Party(PartyAction),
+}
+
+/// An operator command.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdminCommand {
+    /// Re-read the quest book.
+    Reload,
+    /// Complete a quest for a player.
+    Complete {
+        /// The player.
+        player: PlayerId,
+        /// The quest.
+        quest: QuestId,
+    },
+    /// Reset one quest or every quest of a player.
+    Reset {
+        /// The player.
+        player: PlayerId,
+        /// The quest, or all when absent.
+        quest: Option<QuestId>,
+    },
+    /// Import a GTNH `DefaultQuests.json`.
+    ImportGtnh {
+        /// The path the server reads.
+        path: String,
+    },
+}
+
+impl Command {
+    /// Whether the caller must be an operator.
+    pub fn requires_op(&self) -> bool {
+        matches!(self, Self::Admin(_))
+    }
+}
+
+/// Why a command line was refused.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommandError {
+    /// The line does not start with `/`.
+    NotACommand,
+    /// The root is neither `bq_user` nor `bq_admin`.
+    UnknownRoot {
+        /// The root seen.
+        root: String,
+    },
+    /// A known root has no such subcommand.
+    UnknownSubcommand {
+        /// The subcommand seen.
+        name: String,
+    },
+    /// A required argument is missing.
+    MissingArgument {
+        /// Its name.
+        name: &'static str,
+    },
+    /// An argument does not parse.
+    InvalidArgument {
+        /// Its name.
+        name: &'static str,
+        /// The value seen.
+        value: String,
+    },
+    /// A path argument leaves the server's data directory.
+    UnsafePath {
+        /// The value seen.
+        value: String,
+    },
+}
+
+impl fmt::Display for CommandError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotACommand => f.write_str("a command starts with `/`"),
+            Self::UnknownRoot { root } => write!(f, "unknown command `{root}`"),
+            Self::UnknownSubcommand { name } => write!(f, "unknown subcommand `{name}`"),
+            Self::MissingArgument { name } => write!(f, "missing argument `{name}`"),
+            Self::InvalidArgument { name, value } => {
+                write!(f, "invalid `{name}` value `{value}`")
+            }
+            Self::UnsafePath { value } => write!(f, "unsafe path `{value}`"),
+        }
+    }
+}
+
+impl std::error::Error for CommandError {}
+
+/// Parse a command line.
+pub fn parse(input: &str) -> Result<Command, CommandError> {
+    let trimmed = input.trim();
+    let line = trimmed.strip_prefix('/').ok_or(CommandError::NotACommand)?;
+    let mut words = line.split_whitespace();
+    let root = words.next().ok_or(CommandError::NotACommand)?;
+    match root {
+        "bq_user" => parse_user(&mut words),
+        "bq_admin" => parse_admin(&mut words),
+        other => Err(CommandError::UnknownRoot {
+            root: other.to_owned(),
+        }),
+    }
+}
+
+fn parse_user<'a>(words: &mut impl Iterator<Item = &'a str>) -> Result<Command, CommandError> {
+    match words.next() {
+        Some("party") => Ok(Command::User(UserCommand::Party(parse_party(words)?))),
+        Some(other) => Err(CommandError::UnknownSubcommand {
+            name: other.to_owned(),
+        }),
+        None => Err(CommandError::MissingArgument { name: "party" }),
+    }
+}
+
+fn parse_party<'a>(words: &mut impl Iterator<Item = &'a str>) -> Result<PartyAction, CommandError> {
+    match words.next() {
+        Some("create") => {
+            let policy = match words.next() {
+                None | Some("perplayer") => RewardPolicy::PerPlayer,
+                Some("sharedonce") => RewardPolicy::SharedOnce,
+                Some(other) => {
+                    return Err(CommandError::InvalidArgument {
+                        name: "policy",
+                        value: other.to_owned(),
+                    });
+                }
+            };
+            Ok(PartyAction::Create { policy })
+        }
+        Some("invite") => Ok(PartyAction::Invite {
+            player: player(words, "player")?,
+        }),
+        Some("join") => {
+            let value = words
+                .next()
+                .ok_or(CommandError::MissingArgument { name: "party" })?;
+            let party = value.parse().map_err(|_| CommandError::InvalidArgument {
+                name: "party",
+                value: value.to_owned(),
+            })?;
+            Ok(PartyAction::Join { party })
+        }
+        Some("leave") => Ok(PartyAction::Leave),
+        Some("kick") => Ok(PartyAction::Kick {
+            player: player(words, "player")?,
+        }),
+        Some("info") => Ok(PartyAction::Info),
+        Some(other) => Err(CommandError::UnknownSubcommand {
+            name: other.to_owned(),
+        }),
+        None => Err(CommandError::MissingArgument { name: "action" }),
+    }
+}
+
+fn parse_admin<'a>(words: &mut impl Iterator<Item = &'a str>) -> Result<Command, CommandError> {
+    match words.next() {
+        Some("reload") => Ok(Command::Admin(AdminCommand::Reload)),
+        Some("complete") => Ok(Command::Admin(AdminCommand::Complete {
+            player: player(words, "player")?,
+            quest: quest(words, "quest")?,
+        })),
+        Some("reset") => Ok(Command::Admin(AdminCommand::Reset {
+            player: player(words, "player")?,
+            quest: words
+                .next()
+                .map(|value| {
+                    QuestId::new(value).map_err(|_| CommandError::InvalidArgument {
+                        name: "quest",
+                        value: value.to_owned(),
+                    })
+                })
+                .transpose()?,
+        })),
+        Some("import_gtnh") => {
+            let path = words
+                .next()
+                .ok_or(CommandError::MissingArgument { name: "path" })?;
+            if path.starts_with('/')
+                || path.contains("..")
+                || path.contains('\\')
+                || path.is_empty()
+            {
+                return Err(CommandError::UnsafePath {
+                    value: path.to_owned(),
+                });
+            }
+            Ok(Command::Admin(AdminCommand::ImportGtnh {
+                path: path.to_owned(),
+            }))
+        }
+        Some(other) => Err(CommandError::UnknownSubcommand {
+            name: other.to_owned(),
+        }),
+        None => Err(CommandError::MissingArgument { name: "action" }),
+    }
+}
+
+fn player<'a>(
+    words: &mut impl Iterator<Item = &'a str>,
+    name: &'static str,
+) -> Result<PlayerId, CommandError> {
+    let value = words.next().ok_or(CommandError::MissingArgument { name })?;
+    PlayerId::new(value).map_err(|_| CommandError::InvalidArgument {
+        name,
+        value: value.to_owned(),
+    })
+}
+
+fn quest<'a>(
+    words: &mut impl Iterator<Item = &'a str>,
+    name: &'static str,
+) -> Result<QuestId, CommandError> {
+    let value = words.next().ok_or(CommandError::MissingArgument { name })?;
+    QuestId::new(value).map_err(|_| CommandError::InvalidArgument {
+        name,
+        value: value.to_owned(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_party_commands_parse() {
+        assert_eq!(
+            parse("/bq_user party create sharedonce").unwrap(),
+            Command::User(UserCommand::Party(PartyAction::Create {
+                policy: RewardPolicy::SharedOnce
+            }))
+        );
+        assert_eq!(
+            parse("/bq_user party invite bob").unwrap(),
+            Command::User(UserCommand::Party(PartyAction::Invite {
+                player: PlayerId::new("bob").unwrap()
+            }))
+        );
+        assert!(!parse("/bq_user party info").unwrap().requires_op());
+    }
+
+    #[test]
+    fn admin_commands_require_op_and_parse_arguments() {
+        let command = parse("/bq_admin complete alice 1steel").unwrap();
+        assert!(command.requires_op());
+        assert_eq!(
+            command,
+            Command::Admin(AdminCommand::Complete {
+                player: PlayerId::new("alice").unwrap(),
+                quest: QuestId::new("1steel").unwrap()
+            })
+        );
+        assert_eq!(
+            parse("/bq_admin reset alice").unwrap(),
+            Command::Admin(AdminCommand::Reset {
+                player: PlayerId::new("alice").unwrap(),
+                quest: None
+            })
+        );
+    }
+
+    #[test]
+    fn malformed_and_unsafe_input_is_refused_by_name() {
+        assert_eq!(parse("bq_user party info"), Err(CommandError::NotACommand));
+        assert_eq!(
+            parse("/nope"),
+            Err(CommandError::UnknownRoot {
+                root: "nope".into()
+            })
+        );
+        assert_eq!(
+            parse("/bq_admin complete alice"),
+            Err(CommandError::MissingArgument { name: "quest" })
+        );
+        assert!(matches!(
+            parse("/bq_admin import_gtnh ../secrets"),
+            Err(CommandError::UnsafePath { .. })
+        ));
+        assert!(matches!(
+            parse("/bq_admin import_gtnh /etc/passwd"),
+            Err(CommandError::UnsafePath { .. })
+        ));
+    }
+}

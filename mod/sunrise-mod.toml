@@ -1,0 +1,15 @@
+id = "better_questing"
+name = "BetterQuesting"
+version = "0.1.0"
+description = "A clean-room BetterQuesting for Sunrise: validated quest books, GTNH import, parties and transactional rewards."
+authors = ["darkliro"]
+license = "MIT"
+license_url = "https://opensource.org/license/mit"
+credits = "Behaviour modelled on BetterQuesting (MIT). No Mojang code or assets."
+side = "both"
+api = "0.2"
+capabilities = ["registries"]
+
+[native]
+game = "26.3"
+sunrise = "1a4bfd11a7e8397b2b14164260e5e3ad806dd69e"
