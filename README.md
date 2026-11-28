@@ -5,7 +5,7 @@ into a **pure, fully tested core** and a **thin native adapter** compiled agains
 the pinned Sunrise mod SDK. The core is host-agnostic: no game dependency, no
 GPU, no clock.
 
-> Status: `v0.2.0` completes the non-GUI surface — graph logic, every modelled
+> Status: `v0.2.1` completes the non-GUI surface — graph logic, every modelled
 > `bq_standard` task and reward, GTNH import/export, parties, commands,
 > versioned atomic storage, the client/server contract and a UI-ready projection
 > layer. The interactive screen itself waits on upstream list/clipping widgets
@@ -146,12 +146,12 @@ flock -x /tmp/sunrise_build.lock cargo fmt --all --check
 flock -x /tmp/sunrise_build.lock cargo clippy --workspace --all-targets --locked -- -D warnings
 flock -x /tmp/sunrise_build.lock cargo test --workspace --locked
 python3 packaging/build_smod.py
-cd dist/better_questing-0.2.0
+cd dist/better_questing-0.2.1
 cargo sunrise-mod check
 cargo sunrise-mod build
 ```
 
-The packager materialises `dist/better_questing-0.2.0/` as a native project and
+The packager materialises `dist/better_questing-0.2.1/` as a native project and
 validates package paths, id/version/licence and required files. It strips the
 core's `#[cfg(test)]` modules, because a package refuses the path
 dev-dependency (`SunnyQuests`).

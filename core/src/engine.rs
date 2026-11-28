@@ -569,13 +569,25 @@ impl Engine {
         else {
             return;
         };
-        if let Some(state) = progress
+        let Some(state) = progress
             .quests
             .get_mut(quest_id)
             .and_then(|state| state.tasks.get_mut(task_index))
-        {
-            observe_task(definition, state, event);
+        else {
+            return;
+        };
+        // Checkbox events carry the quest and task they target, so they bypass
+        // `observe_task`; refuse a mismatched target instead of trusting it.
+        if let QuestEvent::Checkbox { quest, task } = event {
+            if quest == quest_id
+                && *task == task_index
+                && matches!(definition, Task::Checkbox { .. })
+            {
+                state.done = true;
+            }
+            return;
         }
+        observe_task(definition, state, event);
     }
 
     /// Recompute unlock and completion states, returning newly completed quests.
@@ -1551,6 +1563,51 @@ mod tests {
             engine.claim(&mut progress, &mut host, &id, None),
             Err(EngineError::AlreadyClaimed { quest: id })
         );
+    }
+
+    #[test]
+    fn observe_one_ticks_only_the_matching_checkbox() {
+        let engine = Engine::new(book());
+        let id = QuestId::new("a").unwrap();
+        let mut progress = Progress::new();
+
+        // A checkbox aimed at another quest or another task must not tick.
+        engine.observe_one(
+            &mut progress,
+            &id,
+            0,
+            &QuestEvent::Checkbox {
+                quest: QuestId::new("elsewhere").unwrap(),
+                task: 0,
+            },
+        );
+        engine.observe_one(
+            &mut progress,
+            &id,
+            0,
+            &QuestEvent::Checkbox {
+                quest: id.clone(),
+                task: 1,
+            },
+        );
+        assert_eq!(progress.status(&id), QuestStatus::Locked);
+        assert!(engine.evaluate(&mut progress, None).is_empty());
+
+        // The matching event ticks the checkbox and completes the quest.
+        engine.observe_one(
+            &mut progress,
+            &id,
+            0,
+            &QuestEvent::Checkbox {
+                quest: id.clone(),
+                task: 0,
+            },
+        );
+        assert!(progress.quests[&id].tasks[0].done);
+        assert_eq!(engine.evaluate(&mut progress, None), vec![id.clone()]);
+        let mut host = testing::FakeHost::with_capacity(10);
+        let outcome = engine.claim(&mut progress, &mut host, &id, None).unwrap();
+        assert_eq!(outcome.granted.len(), 1);
     }
 
     #[test]
