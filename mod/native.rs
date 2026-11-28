@@ -7,41 +7,46 @@
 //! - the book is imported from a GTNH `DefaultQuests.json` in the world's data (or the
 //!   `better_questing/` folder), re-read on every command-tree rebuild (`/reload`);
 //! - per-player [`Progress`] lives in a server attachment keyed by the book id;
-//! - pickups, crafts, advancements and player kills feed [`Engine::observe`], and
-//!   [`Engine::evaluate`] runs each server tick;
+//! - pickups, crafts, advancements, kills, block breaks, experience, dimension changes,
+//!   entity interactions and (throttled) meetings and locations feed [`Engine`];
 //! - `/bq_user` and `/bq_admin` are parsed by [`crate::commands::parse`];
-//! - parties live in [`PartyManager`].
+//! - parties live in [`PartyManager`] and are saved atomically beside the world.
 //!
 //! The interactive book screen is deliberately not built here. Sunrise's mod API does
 //! expose the primitive (`ClientHost::mod_screen_open`, `ScreenWidget` and the screen
 //! input hooks), but a book needs a scrolling selection list and clipping, which are
 //! tracked upstream in sunrise-org/sunrise#5437 and #1173 (G11, see #7115). The screen
-//! half is isolated behind [`screen::QuestScreen`] so it can be mounted without touching
-//! the core when those widgets land. Until then the mod is fully playable by command.
+//! half is isolated behind [`screen::QuestScreen`]; the full projection layer is
+//! `crate::ui::UiState` and `docs/UI_INTEGRATION.md`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use mod_api::{
     AttachmentCodec, AttachmentDescriptor, AttachmentError, AttachmentKey, Command,
     CommandArgumentValue, CommandInvocation, Compound, Flow, Holder, Hooks, Identifier,
     ItemCraftedEvent, ItemPickedUpPostEvent, ItemStack, LivingDeathEvent, PackType,
-    PlayerAdvancementDoneEvent, PlayerLoggedInEvent, PlayerRef, RegisterCommandsEvent, ServerHost,
-    ServerTickEvent, Tag, Text,
+    PlayerAdvancementDoneEvent, PlayerChangedDimensionEvent, PlayerDestroyedBlockEvent,
+    PlayerInventoryChangedEvent, PlayerLoggedInEvent, PlayerRef, PickupXpEvent,
+    RegisterCommandsEvent, ServerHost, ServerTickEvent, Tag, Text,
 };
 
 use crate::commands::{self, AdminCommand, Command as CoreCommand, UserCommand};
 use crate::engine::{
     ClaimHost, ClaimOutcome, Engine, EngineError, Position, Progress, QuestEvent, QuestStatus,
+    task_progress, task_satisfied,
 };
 use crate::id::{PlayerId, QuestId, ResourceId};
 use crate::import;
-use crate::model::{ItemRequirement, ItemStackSpec, QuestBook};
+use crate::model::{ItemRequirement, ItemStackSpec, QuestBook, Reward, Task};
 use crate::net::PartyAction;
 use crate::party::{PartyError, PartyId, PartyManager, RewardPolicy};
 use crate::storage;
+use crate::ui::QuestBookView;
 
 /// The package id, which also names the screen and the attachment namespace.
 pub const MOD_ID: &str = "better_questing";
@@ -53,12 +58,9 @@ const PROGRESS_ATTACHMENT: &str = "better_questing:progress";
 pub const BOOK_ID: &str = "gtnh";
 
 /// Where the book is read from: the world's datapack first, then the world folder.
-///
-/// Resource locations must be lowercase; the core's constant is the single
-/// source of truth and its workspace test parses it. `BOOK_FILE` keeps GTNH's
-/// capitalised filename for the on-disk fallback.
 const BOOK_RESOURCE: &str = crate::BOOK_RESOURCE;
 const BOOK_FILE: &str = "better_questing/DefaultQuests.json";
+const PARTY_FILE: &str = "better_questing/parties.json";
 
 /// The book loaded at the last command-tree rebuild (`/reload` included).
 static BOOK: RwLock<Option<Arc<QuestBook>>> = RwLock::new(None);
@@ -66,8 +68,15 @@ static BOOK: RwLock<Option<Arc<QuestBook>>> = RwLock::new(None);
 /// The live attachment key, issued once during registration.
 static PROGRESS_KEY: RwLock<Option<AttachmentKey<Progress>>> = RwLock::new(None);
 
-/// Parties survive for the life of the server process.
+/// Parties survive for the life of the server process and are mirrored to disk.
 static PARTIES: OnceLock<Mutex<PartyManager>> = OnceLock::new();
+
+/// A monotonic server-tick counter for throttling.
+static TICKS: AtomicU64 = AtomicU64::new(0);
+
+/// Meetings already counted, so a nearby mob is not counted every scan.
+type MeetingKey = (String, String, usize, u32);
+static SEEN_MEETINGS: OnceLock<Mutex<BTreeSet<MeetingKey>>> = OnceLock::new();
 
 fn book() -> Option<Arc<QuestBook>> {
     BOOK.read().ok().and_then(|book| book.clone())
@@ -79,6 +88,10 @@ fn progress_key() -> Option<AttachmentKey<Progress>> {
 
 fn parties() -> &'static Mutex<PartyManager> {
     PARTIES.get_or_init(|| Mutex::new(PartyManager::new()))
+}
+
+fn seen_meetings() -> &'static Mutex<BTreeSet<MeetingKey>> {
+    SEEN_MEETINGS.get_or_init(|| Mutex::new(BTreeSet::new()))
 }
 
 /// Encode the versioned core state into one NBT string.
@@ -130,11 +143,12 @@ impl Hooks for BetterQuesting {
         // reading the book here makes reload idempotent and independent of tick state.
         match load_book(host) {
             Ok(report) => println!(
-                "{MOD_ID}: loaded {} chapters, {} quests, {} warnings",
-                report.chapters, report.quests, report.warnings
+                "{MOD_ID}: loaded {} chapters, {} quests, {} tasks, {} warnings",
+                report.chapters, report.quests, report.tasks, report.warnings
             ),
             Err(error) => eprintln!("{MOD_ID}: book not loaded: {error}"),
         }
+        load_parties(host);
 
         event.commands.push(
             Command::new("bq_user [args:text]")
@@ -153,18 +167,36 @@ impl Hooks for BetterQuesting {
         let Some(player) = host.player(event.player) else {
             return;
         };
-        let Some(progress) = load_progress(host, player) else {
+        let Some(mut progress) = load_progress(host, player) else {
             return;
         };
+        if let Some(identity) = player_identity(host, player)
+            && let Ok(manager) = parties().lock()
+        {
+            let applied = manager.apply_shared(&identity, &mut progress);
+            if !applied.is_empty() {
+                save_progress(host, player, progress.clone());
+            }
+        }
         let done = book
             .order()
             .iter()
             .filter(|id| progress.status(id).is_done())
             .count();
+        let claimable = book
+            .order()
+            .iter()
+            .filter(|id| progress.status(id) == QuestStatus::Complete)
+            .count();
+        let extra = if claimable > 0 {
+            format!(" {claimable} reward(s) waiting (/bq_user claimall).")
+        } else {
+            String::new()
+        };
         let _ = player.tell(
             host,
             Text::literal(format!(
-                "BetterQuesting: {done}/{} quests done. Use /bq_user list.",
+                "BetterQuesting: {done}/{} quests done.{extra} Use /bq_user list.",
                 book.order().len()
             )),
         );
@@ -208,7 +240,14 @@ impl Hooks for BetterQuesting {
         event: &mut PlayerAdvancementDoneEvent<'_>,
     ) {
         if let Ok(id) = ResourceId::new(event.advancement) {
-            observe(host, event.player, QuestEvent::Advancement { id });
+            observe(
+                host,
+                event.player,
+                QuestEvent::Advancement { id: id.clone() },
+            );
+            // A trigger task commonly mirrors an advancement id; this is the
+            // only server-side source for `Task::Trigger` without a custom hook.
+            observe(host, event.player, QuestEvent::Trigger { id });
         }
     }
 
@@ -231,20 +270,158 @@ impl Hooks for BetterQuesting {
         Flow::Continue
     }
 
+    fn player_destroyed_block(
+        &self,
+        host: mod_api::HostSide<'_>,
+        event: &mut PlayerDestroyedBlockEvent,
+    ) {
+        let mod_api::HostSide::Server(host) = host else {
+            return;
+        };
+        let Some(player) = host.players().acting_player() else {
+            return;
+        };
+        let Some(block) = host
+            .block_state_string(event.state)
+            .and_then(|name| ResourceId::new(name).ok())
+        else {
+            return;
+        };
+        let uuid = player.uuid();
+        observe(host, uuid, QuestEvent::BlockBreak { block, count: 1 });
+    }
+
+    fn pickup_xp(&self, host: &mut dyn ServerHost, event: &mut PickupXpEvent<'_>) -> Flow {
+        let amount = event.orb.value(host).unwrap_or(0);
+        if amount <= 0 {
+            return Flow::Continue;
+        }
+        observe(
+            host,
+            event.player,
+            QuestEvent::Experience {
+                amount: amount as u32,
+                levels: false,
+            },
+        );
+        Flow::Continue
+    }
+
+    fn player_inventory_changed(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut PlayerInventoryChangedEvent<'_>,
+    ) {
+        let Some(player) = host.player(event.player) else {
+            return;
+        };
+        let Some(book) = book() else {
+            return;
+        };
+        let Some(mut progress) = load_progress(host, player) else {
+            return;
+        };
+        let engine = Engine::new(book);
+        let now = now_seconds(host, player);
+        let completed = {
+            let reader = InventoryReader::new(host, player);
+            engine.detect_all(&mut progress, &reader, None, now)
+        };
+        if !completed.is_empty() {
+            save_progress(host, player, progress.clone());
+            notify_completed(host, player, &engine, &completed);
+        }
+    }
+
+    fn player_changed_dimension(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut PlayerChangedDimensionEvent<'_>,
+    ) {
+        let Some(player) = host.player(event.player) else {
+            return;
+        };
+        let Some(mut progress) = load_progress(host, player) else {
+            return;
+        };
+        let Some(book) = book() else {
+            return;
+        };
+        let engine = Engine::new(book);
+        let now = now_seconds(host, player);
+        let position = player_position(host, player);
+        let completed = engine.evaluate_at(&mut progress, position.as_ref(), now);
+        save_progress(host, player, progress.clone());
+        if !completed.is_empty() {
+            notify_completed(host, player, &engine, &completed);
+        }
+        let _ = auto_claim(host, player, &mut progress, &engine, &completed, now);
+        save_progress(host, player, progress);
+    }
+
+    fn entity_interact(
+        &self,
+        host: mod_api::HostSide<'_>,
+        event: &mut mod_api::EntityInteractEvent<'_>,
+    ) -> Option<mod_api::InteractionResult> {
+        let mod_api::HostSide::Server(host) = host else {
+            return None;
+        };
+        let player = host.players().acting_player()?;
+        let uuid = player.uuid();
+        if let Ok(entity) = ResourceId::new(event.kind) {
+            observe(
+                host,
+                uuid,
+                QuestEvent::InteractEntity {
+                    entity,
+                    count: 1,
+                },
+            );
+        }
+        if let Some(stack) = event.stack
+            && let Some(item) = stack_resource(host, stack)
+        {
+            observe(host, uuid, QuestEvent::InteractItem { item, count: 1 });
+        }
+        // TODO(sunrise-sdk): a right-click on a block with an item has no
+        // server hook in this build, so `InteractItem` is only observed on an
+        // entity interaction. The core event and counter are already ready.
+        None
+    }
+
     fn server_tick(&self, host: &mut dyn ServerHost, _: &mut ServerTickEvent<'_>) {
+        let tick = TICKS.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        let location_due = tick.is_multiple_of(20);
+        let meeting_due = tick.is_multiple_of(40);
+        if !location_due && !meeting_due {
+            return;
+        }
         let Some(book) = book() else {
             return;
         };
         let engine = Engine::new(book);
         for player in host.players().server_players() {
-            let position = player_position(host, player);
             let Some(mut progress) = load_progress(host, player) else {
                 continue;
             };
-            let completed = engine.evaluate(&mut progress, position.as_ref());
+            let now = now_seconds(host, player);
+            if meeting_due {
+                scan_meetings(host, player, &mut progress, &engine);
+            }
+            let position = if location_due {
+                player_position(host, player)
+            } else {
+                None
+            };
+            let completed = engine.evaluate_at(&mut progress, position.as_ref(), now);
+            let claimed = auto_claim(host, player, &mut progress, &engine, &completed, now);
             save_progress(host, player, progress);
             if !completed.is_empty() {
                 notify_completed(host, player, &engine, &completed);
+            }
+            for outcome in claimed {
+                tell_claim(host, player, &outcome);
             }
         }
     }
@@ -254,6 +431,7 @@ impl Hooks for BetterQuesting {
 struct BookReport {
     chapters: usize,
     quests: usize,
+    tasks: usize,
     warnings: usize,
 }
 
@@ -264,6 +442,7 @@ fn load_book(host: &mut dyn ServerHost) -> Result<BookReport, String> {
     let report = BookReport {
         chapters: outcome.report.chapters,
         quests: outcome.report.quests,
+        tasks: outcome.report.tasks,
         warnings: outcome.report.warnings.len(),
     };
     if let Ok(mut slot) = BOOK.write() {
@@ -295,6 +474,39 @@ fn read_book_json(host: &mut dyn ServerHost) -> Result<String, String> {
     Err(format!(
         "no {BOOK_RESOURCE} in the world's data packs and no {BOOK_FILE} in the world folder"
     ))
+}
+
+fn load_parties(host: &mut dyn ServerHost) {
+    let Some(path) = party_path(host) else {
+        return;
+    };
+    if !path.is_file() {
+        return;
+    }
+    match storage::load_parties(&path) {
+        Ok(manager) => {
+            if let Ok(mut slot) = parties().lock() {
+                *slot = manager;
+            }
+        }
+        Err(error) => eprintln!("{MOD_ID}: parties not loaded from {}: {error}", path.display()),
+    }
+}
+
+fn save_parties(host: &mut dyn ServerHost) {
+    let Some(path) = party_path(host) else {
+        return;
+    };
+    let Ok(manager) = parties().lock() else {
+        return;
+    };
+    if let Err(error) = storage::save_parties(&path, &manager) {
+        eprintln!("{MOD_ID}: parties not saved to {}: {error}", path.display());
+    }
+}
+
+fn party_path(host: &mut dyn ServerHost) -> Option<PathBuf> {
+    host.world_dir().map(|dir| dir.join(PARTY_FILE))
 }
 
 /// Run one `/bq_user` or `/bq_admin` line through the core parser.
@@ -338,7 +550,7 @@ fn run_user(
         return Err(Box::new(Text::literal("this is an operator command")));
     };
     match user {
-        UserCommand::List => {
+        UserCommand::List { chapter } => {
             let Some(book) = book() else {
                 return Err(Box::new(Text::literal("the quest book is not loaded")));
             };
@@ -352,15 +564,30 @@ fn run_user(
                 let Some(quest) = book.quest(id) else {
                     continue;
                 };
+                if chapter
+                    .as_ref()
+                    .is_some_and(|chapter| book.chapter_of(id).is_none_or(|c| &c.id != chapter))
+                {
+                    continue;
+                }
                 if !engine.is_visible(&progress, quest) {
                     hidden += 1;
                     continue;
                 }
+                let status = progress.status(&quest.id);
+                let suffix = if status == QuestStatus::Complete {
+                    " [claim]"
+                } else if quest.is_repeatable() && status.is_done() {
+                    " [repeatable]"
+                } else {
+                    ""
+                };
                 lines.push(format!(
-                    "{} [{}] {}",
+                    "{} [{}] {} x{}{suffix}",
                     quest.id,
-                    status_label(progress.status(&quest.id)),
-                    quest.title
+                    status.label(),
+                    quest.title,
+                    quest.tasks.len()
                 ));
                 if lines.len() == 20 {
                     break;
@@ -376,6 +603,39 @@ fn run_user(
             }
             send_lines(host, player, lines)
         }
+        UserCommand::Chapters => {
+            let Some(book) = book() else {
+                return Err(Box::new(Text::literal("the quest book is not loaded")));
+            };
+            let engine = Engine::new(book.clone());
+            let Some(progress) = load_progress(host, player) else {
+                return Err(Box::new(Text::literal("the book is not loaded")));
+            };
+            let view = QuestBookView::build(&book, &progress, &engine);
+            let mut lines: Vec<String> = view
+                .chapters
+                .iter()
+                .map(|chapter| {
+                    format!(
+                        "{}: {}/{} done{}{}",
+                        chapter.title,
+                        chapter.done,
+                        chapter.total,
+                        if chapter.claimable > 0 {
+                            format!(", {} claimable", chapter.claimable)
+                        } else {
+                            String::new()
+                        },
+                        if chapter.total == 0 { " (empty)" } else { "" }
+                    )
+                })
+                .collect();
+            lines.push(format!(
+                "total: {}/{} done, {} claimable",
+                view.done, view.total, view.claimable
+            ));
+            send_lines(host, player, lines)
+        }
         UserCommand::Status { quest } => {
             let Some(book) = book() else {
                 return Err(Box::new(Text::literal("the quest book is not loaded")));
@@ -388,24 +648,49 @@ fn run_user(
                 Some(id) => match book.quest(&id) {
                     Some(entry) => {
                         let state = progress.get(&id);
-                        let done = state.map_or(0, |state| {
+                        let mut lines = vec![format!(
+                            "{} [{}] {} ({}/{} tasks, {} repeats)",
+                            entry.id,
+                            progress.status(&id).label(),
+                            entry.title,
                             entry
                                 .tasks
                                 .iter()
                                 .enumerate()
-                                .filter(|(index, _)| {
-                                    state.tasks.get(*index).is_some_and(|task| task.done)
+                                .filter(|(index, task)| {
+                                    state
+                                        .and_then(|state| state.tasks.get(*index))
+                                        .is_some_and(|state| task_satisfied(task, state, None))
                                 })
-                                .count()
-                        });
-                        vec![format!(
-                            "{} [{}] {} ({done}/{} tasks, {} repeats)",
-                            entry.id,
-                            status_label(progress.status(&id)),
-                            entry.title,
+                                .count(),
                             entry.tasks.len(),
                             state.map_or(0, |state| state.repeats)
-                        )]
+                        )];
+                        for (index, task) in entry.tasks.iter().enumerate() {
+                            let (current, required) = state
+                                .and_then(|state| state.tasks.get(index))
+                                .map_or((0, 0), |state| task_progress(task, state));
+                            let done = state
+                                .and_then(|state| state.tasks.get(index))
+                                .is_some_and(|state| task_satisfied(task, state, None));
+                            lines.push(format!(
+                                "  {index}. {} {current}/{required}{}",
+                                task.kind(),
+                                if done { " [done]" } else { "" }
+                            ));
+                        }
+                        if !entry.rewards.is_empty() {
+                            lines.push(format!(
+                                "  rewards: {}",
+                                entry
+                                    .rewards
+                                    .iter()
+                                    .map(Reward::kind)
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ));
+                        }
+                        lines
                     }
                     None => vec![format!("unknown quest {id}")],
                 },
@@ -431,11 +716,10 @@ fn run_user(
                 return Err(Box::new(Text::literal("the quest book is not loaded")));
             };
             let identity = player_identity(host, player);
-            if !parties()
-                .lock()
-                .map(|mut parties| parties.take_claim(&identity, &quest))
-                .unwrap_or(true)
-            {
+            let single = book
+                .quest(&quest)
+                .is_some_and(|entry| entry.party_single_reward);
+            if !party_may_claim(identity.as_ref(), &quest, single) {
                 return Err(Box::new(Text::literal(
                     "this party already claimed that quest",
                 )));
@@ -444,25 +728,151 @@ fn run_user(
                 return Err(Box::new(Text::literal("the book is not loaded")));
             };
             let engine = Engine::new(book);
+            let now = now_seconds(host, player);
             let outcome = {
                 let mut claim = InventoryClaim::new(host, player);
-                engine.claim(&mut progress, &mut claim, &quest, choice)
+                engine.claim_at(&mut progress, &mut claim, &quest, choice, now)
             };
             match outcome {
                 Ok(outcome) => {
                     save_progress(host, player, progress);
+                    run_claim_commands(host, &outcome);
                     tell_claim(host, player, &outcome);
                     Ok(1)
                 }
                 Err(error) => Err(Box::new(Text::literal(error.to_string()))),
             }
         }
-        UserCommand::Party(action) => {
-            let identity = player_identity(host, player);
-            let lines = handle_party(&identity, &action)
-                .map_err(|error| Box::new(Text::literal(party_error(&error))))?;
+        UserCommand::ClaimAll => {
+            let Some(book) = book() else {
+                return Err(Box::new(Text::literal("the quest book is not loaded")));
+            };
+            let Some(mut progress) = load_progress(host, player) else {
+                return Err(Box::new(Text::literal("the book is not loaded")));
+            };
+            let engine = Engine::new(book);
+            let now = now_seconds(host, player);
+            let outcomes = {
+                let mut claim = InventoryClaim::new(host, player);
+                engine.claim_all(&mut progress, &mut claim, now)
+            };
+            save_progress(host, player, progress);
+            if outcomes.is_empty() {
+                return send_lines(
+                    host,
+                    player,
+                    vec!["no reward is ready to claim (choices need /bq_user claim)".to_owned()],
+                );
+            }
+            let mut lines = Vec::new();
+            for (quest, outcome) in &outcomes {
+                run_claim_commands(host, outcome);
+                lines.push(format!("claimed {quest}: {} stack(s)", outcome.granted.len()));
+            }
             send_lines(host, player, lines)
         }
+        UserCommand::Detect { quest } => {
+            let Some(book) = book() else {
+                return Err(Box::new(Text::literal("the quest book is not loaded")));
+            };
+            let Some(mut progress) = load_progress(host, player) else {
+                return Err(Box::new(Text::literal("the book is not loaded")));
+            };
+            let engine = Engine::new(book);
+            let now = now_seconds(host, player);
+            let completed = {
+                let reader = InventoryReader::new(host, player);
+                match quest {
+                    Some(id) => match engine.detect(&mut progress, &reader, &id, None, now) {
+                        Ok(completed) => completed,
+                        Err(error) => return Err(Box::new(Text::literal(error.to_string()))),
+                    },
+                    None => engine.detect_all(&mut progress, &reader, None, now),
+                }
+            };
+            save_progress(host, player, progress);
+            let lines = if completed.is_empty() {
+                vec!["detect: nothing new".to_owned()]
+            } else {
+                completed
+                    .iter()
+                    .map(|id| format!("detect: {id} is complete"))
+                    .collect()
+            };
+            send_lines(host, player, lines)
+        }
+        UserCommand::Check { quest, task } => {
+            let Some(book) = book() else {
+                return Err(Box::new(Text::literal("the quest book is not loaded")));
+            };
+            let Some(entry) = book.quest(&quest) else {
+                return Err(Box::new(Text::literal(format!("unknown quest {quest}"))));
+            };
+            let index = match task {
+                Some(index) => index as usize,
+                None => entry
+                    .tasks
+                    .iter()
+                    .position(|task| matches!(task, Task::Checkbox { .. }))
+                    .ok_or_else(|| Box::new(Text::literal("this quest has no checkbox")))?,
+            };
+            if !matches!(entry.tasks.get(index), Some(Task::Checkbox { .. })) {
+                return Err(Box::new(Text::literal("that task is not a checkbox")));
+            }
+            let Some(mut progress) = load_progress(host, player) else {
+                return Err(Box::new(Text::literal("the book is not loaded")));
+            };
+            let engine = Engine::new(book);
+            let now = now_seconds(host, player);
+            engine.observe_one(
+                &mut progress,
+                &quest,
+                index,
+                &QuestEvent::Checkbox {
+                    quest: quest.clone(),
+                    task: index,
+                },
+            );
+            let position = player_position(host, player);
+            let completed = engine.evaluate_at(&mut progress, position.as_ref(), now);
+            save_progress(host, player, progress);
+            if !completed.is_empty() {
+                notify_completed(host, player, &engine, &completed);
+            }
+            send_lines(host, player, vec![format!("checked {quest} task {index}")])
+        }
+        UserCommand::Party(action) => {
+            let identity = player_identity(host, player)
+                .ok_or_else(|| Box::new(Text::literal("could not identify the player")))?;
+            let now = now_seconds(host, player);
+            let lines = handle_party(host, &identity, &action, now)
+                .map_err(|error| Box::new(Text::literal(party_error(&error))))?;
+            save_parties(host);
+            send_lines(host, player, lines)
+        }
+    }
+}
+
+fn party_may_claim(identity: Option<&PlayerId>, quest: &QuestId, single: bool) -> bool {
+    let Some(identity) = identity else {
+        return true;
+    };
+    let Ok(mut manager) = parties().lock() else {
+        return true;
+    };
+    let policy_single = manager
+        .party_of(identity)
+        .is_some_and(|party| party.policy == RewardPolicy::SharedOnce);
+    if single || policy_single {
+        manager.take_claim_shared(identity, quest)
+    } else {
+        true
+    }
+}
+
+fn run_claim_commands(host: &mut dyn ServerHost, outcome: &ClaimOutcome) {
+    for command in &outcome.commands {
+        let _ = host.commands().run_command(command);
     }
 }
 
@@ -479,7 +889,12 @@ fn send_lines(
     Ok(1)
 }
 
-fn handle_party(actor: &PlayerId, action: &PartyAction) -> Result<Vec<String>, PartyError> {
+fn handle_party(
+    _host: &mut dyn ServerHost,
+    actor: &PlayerId,
+    action: &PartyAction,
+    now: u64,
+) -> Result<Vec<String>, PartyError> {
     let mut manager = parties().lock().map_err(|_| PartyError::NotInParty {
         player: actor.clone(),
     })?;
@@ -489,15 +904,35 @@ fn handle_party(actor: &PlayerId, action: &PartyAction) -> Result<Vec<String>, P
             Ok(vec![format!("party {} created", id.get())])
         }
         PartyAction::Invite { player } => {
-            let id = manager.invite(actor, player)?;
+            // Five minutes to accept, then the invite disappears.
+            let id = manager.invite_at(actor, player, now, Some(300))?;
             Ok(vec![format!("invited {} to party {}", player, id.get())])
         }
         PartyAction::Join { party } => {
             let id = PartyId::new(*party).ok_or(PartyError::NotInParty {
                 player: actor.clone(),
             })?;
-            manager.join(actor, id)?;
+            manager.join_at(actor, id, now)?;
             Ok(vec![format!("joined party {}", party)])
+        }
+        PartyAction::Accept => {
+            let party = manager
+                .parties
+                .iter()
+                .find(|(_, party)| party.is_invited(actor, now))
+                .map(|(id, _)| *id)
+                .ok_or_else(|| PartyError::NotInvited {
+                    player: actor.clone(),
+                })?;
+            manager.join_at(actor, party, now)?;
+            Ok(vec![format!("joined party {}", party.get())])
+        }
+        PartyAction::Decline { party } => {
+            let id = PartyId::new(*party).ok_or_else(|| PartyError::NotInParty {
+                player: actor.clone(),
+            })?;
+            manager.decline(actor, id)?;
+            Ok(vec!["invitation declined".to_owned()])
         }
         PartyAction::Leave => {
             manager.leave(actor)?;
@@ -516,8 +951,13 @@ fn handle_party(actor: &PlayerId, action: &PartyAction) -> Result<Vec<String>, P
                 RewardPolicy::SharedOnce => "shared-once",
             };
             Ok(vec![format!(
-                "party {} ({}), leader {}, members: {}",
+                "party {}{} ({}), leader {}, members: {}",
                 party.id.get(),
+                party
+                    .name
+                    .as_ref()
+                    .map(|name| format!(" \"{name}\""))
+                    .unwrap_or_default(),
                 policy,
                 party.leader,
                 party
@@ -527,6 +967,18 @@ fn handle_party(actor: &PlayerId, action: &PartyAction) -> Result<Vec<String>, P
                     .collect::<Vec<_>>()
                     .join(", ")
             )])
+        }
+        PartyAction::Rename { name } => {
+            manager.rename(actor, name)?;
+            Ok(vec![format!("party renamed to {name}")])
+        }
+        PartyAction::Transfer { player } => {
+            manager.transfer(actor, player)?;
+            Ok(vec![format!("leadership transferred to {player}")])
+        }
+        PartyAction::Disband => {
+            let id = manager.disband(actor)?;
+            Ok(vec![format!("party {} disbanded", id.get())])
         }
     }
 }
@@ -543,8 +995,8 @@ fn run_admin(
         AdminCommand::Reload => {
             let report = load_book(host).map_err(|text| Box::new(Text::literal(text)))?;
             let line = format!(
-                "reloaded {} chapters, {} quests, {} warnings",
-                report.chapters, report.quests, report.warnings
+                "reloaded {} chapters, {} quests, {} tasks, {} warnings",
+                report.chapters, report.quests, report.tasks, report.warnings
             );
             if let Some(player) = source {
                 let _ = player.tell(host, Text::literal(line.clone()));
@@ -559,19 +1011,13 @@ fn run_admin(
             let Some(book) = book() else {
                 return Err(Box::new(Text::literal("the quest book is not loaded")));
             };
-            if book.quest(&quest).is_none() {
-                return Err(Box::new(Text::literal(format!("unknown quest {quest}"))));
-            }
+            let engine = Engine::new(book);
             let Some(mut progress) = load_progress(host, target) else {
                 return Err(Box::new(Text::literal("the book is not loaded")));
             };
-            progress.ensure(&book);
-            if let Some(state) = progress.quests.get_mut(&quest) {
-                state.status = QuestStatus::Complete;
-                for task in &mut state.tasks {
-                    task.done = true;
-                }
-            }
+            engine
+                .force_complete(&mut progress, &quest)
+                .map_err(|error| Box::new(Text::literal(error.to_string())))?;
             save_progress(host, target, progress);
             let _ = target.tell(
                 host,
@@ -586,19 +1032,38 @@ fn run_admin(
             let Some(book) = book() else {
                 return Err(Box::new(Text::literal("the quest book is not loaded")));
             };
+            let engine = Engine::new(book);
             let Some(mut progress) = load_progress(host, target) else {
                 return Err(Box::new(Text::literal("the book is not loaded")));
             };
             match &quest {
-                Some(id) => {
-                    progress.quests.remove(id);
-                }
-                None => progress = Progress::new(),
+                Some(id) => engine.reset_quest(&mut progress, id),
+                None => engine.reset_all(&mut progress),
             }
-            progress.ensure(&book);
             save_progress(host, target, progress);
             let what = quest.map_or_else(|| "all quests".to_owned(), |id| id.to_string());
             let _ = target.tell(host, Text::literal(format!("reset {what}")));
+            Ok(1)
+        }
+        AdminCommand::ClaimReset { player, quest } => {
+            let Some(target) = online_player(host, &player) else {
+                return Err(Box::new(Text::literal(format!("{player} is not online"))));
+            };
+            let Some(book) = book() else {
+                return Err(Box::new(Text::literal("the quest book is not loaded")));
+            };
+            let engine = Engine::new(book);
+            let Some(mut progress) = load_progress(host, target) else {
+                return Err(Box::new(Text::literal("the book is not loaded")));
+            };
+            let ok = engine.claim_reset(&mut progress, &quest);
+            save_progress(host, target, progress);
+            let line = if ok {
+                format!("quest {quest} may be claimed again")
+            } else {
+                format!("quest {quest} was not claimed")
+            };
+            let _ = target.tell(host, Text::literal(line));
             Ok(1)
         }
         AdminCommand::ImportGtnh { path } => {
@@ -615,14 +1080,19 @@ fn run_admin(
             let outcome = import::import_default_quests(&json)
                 .map_err(|error| Box::new(Text::literal(error.to_string())))?;
             let report = format!(
-                "imported {} chapters, {} quests, {} warnings",
+                "imported {} chapters, {} quests, {} tasks, {} warnings",
                 outcome.report.chapters,
                 outcome.report.quests,
+                outcome.report.tasks,
                 outcome.report.warnings.len()
             );
             let destination = dir.join(BOOK_FILE);
             if let Some(parent) = destination.parent() {
                 let _ = std::fs::create_dir_all(parent);
+            }
+            if destination.is_file() {
+                let backup = destination.with_extension("json.bak");
+                let _ = std::fs::copy(&destination, backup);
             }
             if std::fs::write(&destination, json.as_bytes()).is_ok() {
                 match load_book(host) {
@@ -638,14 +1108,64 @@ fn run_admin(
             println!("{MOD_ID}: {report}");
             Ok(1)
         }
+        AdminCommand::PartyList => {
+            let manager = parties().lock().map_err(|_| {
+                Box::new(Text::literal("the party list is unavailable"))
+            })?;
+            let lines: Vec<String> = manager
+                .list()
+                .into_iter()
+                .map(|party| {
+                    format!(
+                        "party {} ({}), leader {}, {} member(s), {} invite(s)",
+                        party.id.get(),
+                        party.name.unwrap_or_else(|| "unnamed".to_owned()),
+                        party.leader,
+                        party.members.len(),
+                        party.invites.len()
+                    )
+                })
+                .collect();
+            if let Some(player) = source {
+                send_lines(host, player, lines)
+            } else {
+                for line in lines {
+                    println!("{MOD_ID}: {line}");
+                }
+                Ok(1)
+            }
+        }
+        AdminCommand::DebugBook => {
+            let lines = match book() {
+                Some(book) => {
+                    let tasks: usize = book.quests_in_order().map(|quest| quest.tasks.len()).sum();
+                    let rewards: usize =
+                        book.quests_in_order().map(|quest| quest.rewards.len()).sum();
+                    vec![
+                        format!("chapters: {}", book.chapters().len()),
+                        format!("quests: {}", book.len()),
+                        format!("tasks: {tasks}"),
+                        format!("rewards: {rewards}"),
+                    ]
+                }
+                None => vec!["the quest book is not loaded".to_owned()],
+            };
+            if let Some(player) = source {
+                send_lines(host, player, lines)
+            } else {
+                for line in lines {
+                    println!("{MOD_ID}: {line}");
+                }
+                Ok(1)
+            }
+        }
     }
 }
 
 /// Join a server-provided relative path to the world folder, refusing escapes.
 fn safe_join(dir: &Path, relative: &str) -> Result<PathBuf, Box<Text>> {
-    if relative.is_empty() || relative.starts_with('/') || relative.contains('\\') {
-        return Err(Box::new(Text::literal("unsafe path")));
-    }
+    commands::safe_relative(relative)
+        .map_err(|_| Box::new(Text::literal("unsafe path")))?;
     let joined = dir.join(relative);
     let normalized = joined
         .components()
@@ -672,16 +1192,19 @@ fn online_player(host: &mut dyn ServerHost, id: &PlayerId) -> Option<PlayerRef> 
         return Some(player);
     }
     host.players().server_players().into_iter().find(|player| {
-        player.uuid().to_string() == wanted || format!("{:#x}", player.uuid()) == wanted
+        let uuid = player.uuid();
+        uuid.to_string() == wanted || format!("{uuid:#x}") == wanted
     })
 }
 
-fn player_identity(host: &mut dyn ServerHost, player: PlayerRef) -> PlayerId {
+fn player_identity(host: &mut dyn ServerHost, player: PlayerRef) -> Option<PlayerId> {
     let name = player
         .entity()
         .name(host)
         .unwrap_or_else(|| player.uuid().to_string());
-    PlayerId::new(name).unwrap_or_else(|_| PlayerId::new("unknown").expect("non-empty name"))
+    PlayerId::new(name)
+        .or_else(|_| PlayerId::new(player.uuid().to_string()))
+        .ok()
 }
 
 /// Read a player's saved progress, inserting the book's defaults.
@@ -700,9 +1223,23 @@ fn save_progress(host: &mut dyn ServerHost, player: PlayerRef, progress: Progres
     }
 }
 
+fn now_seconds(host: &mut dyn ServerHost, player: PlayerRef) -> u64 {
+    player
+        .entity()
+        .level(host)
+        .and_then(|level| level.game_time(host))
+        .map_or_else(
+            || TICKS.load(Ordering::Relaxed) / 20,
+            |ticks| u64::try_from(ticks.max(0) / 20).unwrap_or(0),
+        )
+}
+
 fn player_position(host: &dyn ServerHost, player: PlayerRef) -> Option<Position> {
     let block = player.entity().block_position(host)?;
     let level = player.entity().level(host)?;
+    // TODO(sunrise-sdk): no player biome or structure lookup is exposed on
+    // this build; those location filters stay unmatched until it is. The core
+    // model and matching already support both.
     Some(Position::new(
         ResourceId::new(level.dimension_id()).ok()?,
         block,
@@ -716,17 +1253,55 @@ fn observe(host: &mut dyn ServerHost, uuid: u128, event: QuestEvent) {
     let Some(book) = book() else {
         return;
     };
-    let position = player_position(host, player);
     let engine = Engine::new(book);
     let Some(mut progress) = load_progress(host, player) else {
         return;
     };
+    let now = now_seconds(host, player);
     engine.observe(&mut progress, &event);
-    let completed = engine.evaluate(&mut progress, position.as_ref());
+    let position = player_position(host, player);
+    let completed = engine.evaluate_at(&mut progress, position.as_ref(), now);
+    let claimed = auto_claim(host, player, &mut progress, &engine, &completed, now);
     save_progress(host, player, progress);
     if !completed.is_empty() {
         notify_completed(host, player, &engine, &completed);
     }
+    for outcome in claimed {
+        tell_claim(host, player, &outcome);
+    }
+}
+
+/// Pay rewards on quests that ask for it, without a claim.
+fn auto_claim(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    progress: &mut Progress,
+    engine: &Engine,
+    completed: &[QuestId],
+    now: u64,
+) -> Vec<ClaimOutcome> {
+    let mut outcomes = Vec::new();
+    for quest in completed {
+        let Some(entry) = engine.book().quest(quest) else {
+            continue;
+        };
+        if !entry.auto_claim || entry.choice_options().is_some() {
+            continue;
+        }
+        let identity = player_identity(host, player);
+        if !party_may_claim(identity.as_ref(), quest, entry.party_single_reward) {
+            continue;
+        }
+        let outcome = {
+            let mut claim = InventoryClaim::new(host, player);
+            engine.claim_at(progress, &mut claim, quest, None, now)
+        };
+        if let Ok(outcome) = outcome {
+            run_claim_commands(host, &outcome);
+            outcomes.push(outcome);
+        }
+    }
+    outcomes
 }
 
 fn notify_completed(
@@ -736,20 +1311,25 @@ fn notify_completed(
     completed: &[QuestId],
 ) {
     let identity = player_identity(host, player);
-    if let Ok(mut parties) = parties().lock() {
+    if let Some(identity) = identity.as_ref()
+        && let Ok(mut parties) = parties().lock()
+    {
         for quest in completed {
-            parties.record_completion(&identity, quest);
+            parties.record_completion(identity, quest);
         }
     }
     for quest in completed {
-        let title = engine
-            .book()
-            .quest(quest)
-            .map_or_else(|| quest.to_string(), |entry| entry.title.clone());
+        let Some(entry) = engine.book().quest(quest) else {
+            continue;
+        };
+        if entry.is_silent {
+            continue;
+        }
         let _ = player.tell(
             host,
             Text::literal(format!(
-                "Quest complete: {title}. Claim with /bq_user claim {quest}"
+                "Quest complete: {}. Claim with /bq_user claim {quest}",
+                entry.title
             )),
         );
     }
@@ -765,6 +1345,9 @@ fn tell_claim(host: &mut dyn ServerHost, player: PlayerRef, outcome: &ClaimOutco
     }
     if outcome.experience.is_some() {
         parts.push("experience".to_owned());
+    }
+    if !outcome.commands.is_empty() {
+        parts.push(format!("{} command(s)", outcome.commands.len()));
     }
     if outcome.repeated {
         parts.push("quest repeats".to_owned());
@@ -786,15 +1369,6 @@ fn status_index(status: QuestStatus) -> usize {
     }
 }
 
-fn status_label(status: QuestStatus) -> &'static str {
-    match status {
-        QuestStatus::Locked => "locked",
-        QuestStatus::Unlocked => "unlocked",
-        QuestStatus::Complete => "complete",
-        QuestStatus::Claimed => "claimed",
-    }
-}
-
 fn party_error(error: &PartyError) -> String {
     error.to_string()
 }
@@ -804,6 +1378,96 @@ fn stack_resource(host: &dyn ServerHost, stack: &ItemStack) -> Option<ResourceId
     let json = host.item_to_json(Some(stack)).ok()?;
     let value: serde_json::Value = serde_json::from_str(&json).ok()?;
     ResourceId::new(value.get("id")?.as_str()?).ok()
+}
+
+/// Scan nearby entities for meeting tasks, counting each entity once.
+fn scan_meetings(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    progress: &mut Progress,
+    engine: &Engine,
+) {
+    let Some(level) = player.entity().level(host) else {
+        return;
+    };
+    let Some(position) = player.entity().position(host) else {
+        return;
+    };
+    let radius = engine
+        .book()
+        .quests_in_order()
+        .flat_map(|quest| quest.tasks.iter())
+        .filter_map(|task| match task {
+            Task::Meeting { radius, .. } => Some(*radius),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    if radius == 0 {
+        return;
+    }
+    let radius = radius.min(32) as f64;
+    let min = [position[0] - radius, position[1] - radius, position[2] - radius];
+    let max = [position[0] + radius, position[1] + radius, position[2] + radius];
+    let mut found: Vec<(u32, String, f64)> = Vec::new();
+    let _ = level.visit_entities_in(
+        host,
+        min,
+        max,
+        &mut |entity| {
+            if let Some(kind) = entity.kind(host).and_then(|kind| kind.id(host))
+                && let Some(distance) = entity.distance_to_sqr(host, position)
+            {
+                found.push((entity.id(), kind.as_str().to_owned(), distance));
+            }
+            std::ops::ControlFlow::Continue(())
+        },
+    );
+    if found.is_empty() {
+        return;
+    }
+    let Some(identity) = player_identity(host, player) else {
+        return;
+    };
+    let Ok(mut seen) = seen_meetings().lock() else {
+        return;
+    };
+    for quest in engine.book().quests_in_order() {
+        for (index, task) in quest.tasks.iter().enumerate() {
+            let Task::Meeting {
+                entity,
+                radius,
+                ..
+            } = task
+            else {
+                continue;
+            };
+            let limit = f64::from(*radius).powi(2);
+            for (id, kind, distance) in &found {
+                if kind != &entity.to_string() || *distance > limit {
+                    continue;
+                }
+                let key = (
+                    identity.as_str().to_owned(),
+                    quest.id.to_string(),
+                    index,
+                    *id,
+                );
+                if !seen.insert(key) {
+                    continue;
+                }
+                engine.observe_one(
+                    progress,
+                    &quest.id,
+                    index,
+                    &QuestEvent::Meet {
+                        entity: entity.clone(),
+                        count: 1,
+                    },
+                );
+            }
+        }
+    }
 }
 
 /// A [`ClaimHost`] over one player's inventory and experience.
@@ -953,26 +1617,146 @@ impl ClaimHost for InventoryClaim<'_> {
     }
 
     fn unlock_quest(&mut self, _quest: &QuestId) {
-        // The core derives unlocks from prerequisites; a direct unlock is not a
-        // status the current `Progress` model stores. Tracked with the screen work.
+        // TODO(sunrise-sdk): `Progress` has no direct-unlock flag yet; the core
+        // derives unlocks from prerequisites. Tracked with the screen work.
+    }
+
+    fn experience(&self) -> (u32, u32) {
+        self.player
+            .experience(self.host)
+            .map_or((0, 0), |experience| {
+                (
+                    u32::try_from(experience.total.max(0)).unwrap_or(0),
+                    u32::try_from(experience.level.max(0)).unwrap_or(0),
+                )
+            })
+    }
+
+    fn take_experience(&mut self, amount: NonZeroU32, levels: bool) -> Result<(), EngineError> {
+        let Some(current) = self.player.experience(self.host) else {
+            return Err(EngineError::InsufficientExperience);
+        };
+        let amount = i32::try_from(amount.get()).unwrap_or(i32::MAX);
+        if levels {
+            if current.level < amount {
+                return Err(EngineError::InsufficientExperience);
+            }
+            let _ = self
+                .player
+                .set_experience_levels(self.host, current.level - amount);
+        } else {
+            if current.total < amount {
+                return Err(EngineError::InsufficientExperience);
+            }
+            let _ = self
+                .player
+                .set_experience_points(self.host, current.total - amount);
+        }
+        Ok(())
+    }
+
+    fn resolve_loot(
+        &self,
+        _table: &ResourceId,
+        _rolls: NonZeroU32,
+    ) -> Option<Vec<ItemStackSpec>> {
+        // TODO(sunrise-sdk): no loot-table resolver is exposed yet. The core
+        // refuses the claim with `UnresolvedLoot` rather than paying nothing.
+        None
+    }
+
+    fn set_scoreboard(&mut self, _objective: &str, _score: i32) {
+        // TODO(sunrise-sdk): the scoreboard host exposes objectives but not a
+        // one-line score write in this build; the command reward path can be
+        // used instead (`scoreboard players set`).
+    }
+
+    fn command_variables(&self) -> BTreeMap<String, String> {
+        let mut variables = BTreeMap::new();
+        if let Some(name) = self.player.entity().name(self.host) {
+            variables.insert("PLAYER".to_owned(), name);
+        }
+        variables.insert("PLAYER_UUID".to_owned(), self.player.uuid().to_string());
+        variables
+    }
+}
+
+/// A read-only [`ClaimHost`] over one player, for detection without mutation.
+struct InventoryReader<'a> {
+    host: &'a dyn ServerHost,
+    player: PlayerRef,
+}
+
+impl<'a> InventoryReader<'a> {
+    fn new(host: &'a dyn ServerHost, player: PlayerRef) -> Self {
+        Self { host, player }
+    }
+
+    fn key(&self, item: &ResourceId) -> Option<mod_api::ItemKey> {
+        let identifier = Identifier::parse(&item.to_string()).ok()?;
+        self.host.item_key(&identifier)
+    }
+}
+
+impl ClaimHost for InventoryReader<'_> {
+    fn item_count(&self, item: &ResourceId) -> u32 {
+        let Some(key) = self.key(item) else {
+            return 0;
+        };
+        self.player
+            .with_inventory(self.host, |inventory| {
+                inventory
+                    .iter()
+                    .filter(|(_, stack)| stack.item() == key)
+                    .map(|(_, stack)| stack.count())
+                    .fold(0u32, u32::saturating_add)
+            })
+            .unwrap_or(0)
+    }
+
+    fn can_accept(&self, _stack: &ItemStackSpec) -> bool {
+        false
+    }
+
+    fn take_many(&mut self, _items: &[ItemRequirement]) -> Result<(), EngineError> {
+        Err(EngineError::HostRefused {
+            operation: "read-only detection",
+        })
+    }
+
+    fn give_all(&mut self, _stacks: &[ItemStackSpec]) -> Result<(), EngineError> {
+        Err(EngineError::HostRefused {
+            operation: "read-only detection",
+        })
+    }
+
+    fn add_experience(&mut self, _amount: NonZeroU32, _levels: bool) {}
+
+    fn unlock_quest(&mut self, _quest: &QuestId) {}
+
+    fn experience(&self) -> (u32, u32) {
+        self.player
+            .experience(self.host)
+            .map_or((0, 0), |experience| {
+                (
+                    u32::try_from(experience.total.max(0)).unwrap_or(0),
+                    u32::try_from(experience.level.max(0)).unwrap_or(0),
+                )
+            })
     }
 }
 
 /// The interactive-screen boundary.
 ///
-/// Sunrise already offers `ClientHost::mod_screen_open` and `ScreenWidget`, but a quest
-/// book is a scrolling selection list with clipping; those widgets are open upstream in
-/// sunrise-org/sunrise#5437 and #1173 (G11, #7115). This module keeps the isolation
-/// explicit: `BookViewModel` is ready, and only a mount implementation is missing.
+/// `crate::ui::UiState` already computes every value a screen paints. This
+/// module keeps the isolation explicit: `QuestScreen` is a thin mount seam for
+/// when sunrise-org/sunrise#5437 and #1173 land. See `docs/UI_INTEGRATION.md`.
 pub mod screen {
-    use crate::ui::BookViewModel;
+    use crate::ui::UiState;
 
     /// A screen host a future adapter can drive from `screen_init_post`.
     pub trait QuestScreen {
-        /// The pure view model the screen is built from.
-        fn view(&self) -> &BookViewModel;
-
-        /// The quest the player selected, if any.
-        fn selected(&self) -> Option<&crate::id::QuestId>;
+        /// The pure UI state the screen is driven by.
+        fn state(&self) -> &UiState;
     }
 }
