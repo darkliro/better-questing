@@ -44,6 +44,7 @@ DIST = ROOT / "dist"
 
 MODULES = [
     "client.rs",
+    "demo.rs",
     "id.rs",
     "graph.rs",
     "model.rs",
@@ -111,6 +112,21 @@ def without_tests(text: str, module: str) -> str:
     if depth != 0 or not text.rstrip().endswith("}"):
         fail(f"{module}'s test module does not end the file")
     return kept
+
+
+def clean_dist(staging: Path) -> None:
+    """Drop the previous archive and stale version folders before a new assemble.
+
+    Every run rebuilds the current staging folder, so an edit in `core/` or `mod/` is never
+    masked by files left from an older version. Older `dist/better_questing-*/` trees are
+    removed too; `dist/` then always describes exactly the manifest's version.
+    """
+    archive = DIST / "better_questing.smod"
+    if archive.exists():
+        archive.unlink()
+    for path in DIST.glob("better_questing-*"):
+        if path.is_dir() and path != staging:
+            shutil.rmtree(path)
 
 
 def assemble(manifest: dict, staging: Path) -> None:
@@ -363,6 +379,7 @@ def main() -> None:
     manifest = read_manifest()
     version = manifest["version"]
     staging = DIST / f"better_questing-{version}"
+    clean_dist(staging)
     assemble(manifest, staging)
     if args.sdk_dir is not None:
         generate_lock(staging, args.sdk_dir.resolve())

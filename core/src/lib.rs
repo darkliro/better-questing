@@ -22,6 +22,7 @@
 
 pub mod client;
 pub mod commands;
+pub mod demo;
 pub mod engine;
 pub mod graph;
 pub mod id;
@@ -33,6 +34,7 @@ pub mod storage;
 pub mod ui;
 
 pub use client::{ChapterCounters, ClientQuestState};
+pub use demo::demo_book;
 pub use engine::{
     ClaimHost, ClaimOutcome, Engine, EngineError, Position, Progress, QuestEvent, QuestProgress,
     QuestStatus, TaskProgress, substitute_command, task_percent, task_progress, task_satisfied,

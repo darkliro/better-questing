@@ -136,10 +136,14 @@ impl ClientQuestState {
                     self.book = Some(book);
                     self.progress = Some(progress);
                     self.engine = Some(engine);
-                    let keep =
-                        self.ui.active_chapter.clone().filter(|id| {
-                            self.book.as_ref().is_some_and(|b| b.chapter(id).is_some())
-                        });
+                    // A fresh state is authoritative: the refusal that explained why the
+                    // book was missing (for example `no-book` before `/bq_admin import_gtnh`)
+                    // must not outlive it, or the screen keeps showing a stale error.
+                    self.error = None;
+                    let previous_chapter = self.ui.active_chapter.clone();
+                    let keep = previous_chapter
+                        .clone()
+                        .filter(|id| self.book.as_ref().is_some_and(|b| b.chapter(id).is_some()));
                     self.refresh_ui();
                     self.ui.active_chapter = keep.or_else(|| {
                         self.ui
@@ -148,6 +152,13 @@ impl ClientQuestState {
                             .first()
                             .map(|chapter| chapter.id.clone())
                     });
+                    if self.ui.active_chapter != previous_chapter
+                        && let Some(canvas) = self.canvas()
+                    {
+                        // Frame the chapter on the first snapshot and on every chapter switch,
+                        // so a lone node at (0, 0) sits in the middle instead of a corner.
+                        let _ = self.ui.viewport.fit_to_bounds(&canvas.bounds);
+                    }
                     self.revision = self.revision.wrapping_add(1);
                 }
             }
@@ -162,6 +173,9 @@ impl ClientQuestState {
                 {
                     entry.status = status;
                 }
+                // The delta proves the server accepted the last action, so a transient
+                // refusal from it is no longer the current state.
+                self.error = None;
                 self.refresh_ui();
                 self.revision = self.revision.wrapping_add(1);
             }
@@ -586,6 +600,45 @@ mod tests {
         );
         assert_eq!(client.chapters()[0].total, 1);
         assert_eq!(client.chapters()[0].claimable, 1);
+    }
+
+    #[test]
+    fn a_snapshot_clears_the_stale_refusal_that_explained_the_missing_book() {
+        let book = book();
+        let mut progress = Progress::new();
+        progress.ensure(&book);
+        let mut client = ClientQuestState::new(Rect::new(0, 0, 640, 480));
+        client.receive(ServerQuestPacket::Error {
+            code: "no-book".to_owned(),
+            message: "the quest book is not loaded on the server".to_owned(),
+        });
+        assert_eq!(
+            client.sync_status(),
+            "no-book: the quest book is not loaded on the server"
+        );
+
+        client.receive(snapshot_packet(&book, &progress));
+        assert!(client.error.is_none());
+        assert!(!client.sync_status().contains("no-book"));
+        assert!(client.synced());
+    }
+
+    #[test]
+    fn the_first_snapshot_centres_the_chapter_in_the_viewport() {
+        let book = book();
+        let mut progress = Progress::new();
+        progress.ensure(&book);
+        let mut client = ClientQuestState::new(Rect::new(0, 0, 640, 480));
+        client.receive(snapshot_packet(&book, &progress));
+
+        let canvas = client.canvas().expect("canvas");
+        let node = client
+            .viewport()
+            .world_rect_to_screen(&canvas.nodes[0].rect)
+            .expect("projected node");
+        let centre = (node.x + node.w / 2, node.y + node.h / 2);
+        assert!((centre.0 - 320).abs() <= 2, "x {centre:?}");
+        assert!((centre.1 - 240).abs() <= 2, "y {centre:?}");
     }
 
     #[test]

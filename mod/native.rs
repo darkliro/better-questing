@@ -1158,6 +1158,23 @@ fn run_user(
             }
             send_lines(host, player, lines)
         }
+        UserCommand::Book => {
+            let identifier = Identifier::parse(BOOK_ITEM)
+                .map_err(|_| Box::new(Text::literal("the quest book item id is invalid")))?;
+            let key = host
+                .item_key(&identifier)
+                .ok_or_else(|| Box::new(Text::literal("this build has no minecraft:book item")))?;
+            let stack = ItemStack::new(key, 1)
+                .ok_or_else(|| Box::new(Text::literal("could not build the quest book stack")))?;
+            player
+                .give_stack(host, stack)
+                .map_err(|_| Box::new(Text::literal("no room for a quest book")))?;
+            send_lines(
+                host,
+                player,
+                vec!["gave you a quest book — right-click it, or press B".to_owned()],
+            )
+        }
         UserCommand::Detect { quest } => {
             let Some(book) = book() else {
                 return Err(Box::new(Text::literal("the quest book is not loaded")));
@@ -1499,6 +1516,50 @@ fn run_admin(
             mark_all_dirty(host);
             Ok(1)
         }
+        AdminCommand::Demo => {
+            let Some(dir) = host.world_dir() else {
+                return Err(Box::new(Text::literal("this server has no world folder")));
+            };
+            let book = crate::demo::demo_book();
+            let json = import::export_default_quests(&book)
+                .map_err(|error| Box::new(Text::literal(error.to_string())))?;
+            let destination = dir.join(BOOK_FILE);
+            if let Some(parent) = destination.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| {
+                    Box::new(Text::literal(format!(
+                        "creating {}: {error}",
+                        parent.display()
+                    )))
+                })?;
+            }
+            if destination.is_file() {
+                let backup = destination.with_extension("json.bak");
+                let _ = std::fs::copy(&destination, backup);
+            }
+            std::fs::write(&destination, json.as_bytes()).map_err(|error| {
+                Box::new(Text::literal(format!(
+                    "writing {}: {error}",
+                    destination.display()
+                )))
+            })?;
+            let chapters = book.chapters().len();
+            let quests = book.len();
+            if let Ok(mut slot) = BOOK.write() {
+                *slot = Some(Arc::new(book));
+            }
+            let line = format!(
+                "demo book written to {} ({chapters} chapters, {quests} quests); \
+                 press B to open it",
+                destination.display()
+            );
+            if let Some(player) = source {
+                let _ = player.tell(host, Text::literal(line.clone()));
+                send_snapshot(host, player);
+            }
+            println!("{MOD_ID}: {line}");
+            mark_all_dirty(host);
+            Ok(1)
+        }
         AdminCommand::PartyList => {
             let manager = parties()
                 .lock()
@@ -1541,7 +1602,12 @@ fn run_admin(
                         format!("rewards: {rewards}"),
                     ]
                 }
-                None => vec!["the quest book is not loaded".to_owned()],
+                None => vec![
+                    "the quest book is not loaded".to_owned(),
+                    "try /bq_admin demo for a ready-made test book, or \
+                     /bq_admin import_gtnh <file> (relative to the world folder)"
+                        .to_owned(),
+                ],
             };
             if let Some(player) = source {
                 send_lines(host, player, lines)

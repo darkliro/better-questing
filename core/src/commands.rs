@@ -57,6 +57,8 @@ pub enum UserCommand {
         /// The task index, or the first checkbox when absent.
         task: Option<u32>,
     },
+    /// Grant the player the item that opens the book.
+    Book,
     /// A party action.
     Party(PartyAction),
 }
@@ -95,6 +97,8 @@ pub enum AdminCommand {
     },
     /// List every party.
     PartyList,
+    /// Write and load the bundled sample book, for a one-command test world.
+    Demo,
     /// Print quick book statistics.
     DebugBook,
 }
@@ -209,6 +213,7 @@ fn parse_user<'a>(words: &mut impl Iterator<Item = &'a str>) -> Result<Command, 
         Some("detect") => Ok(Command::User(UserCommand::Detect {
             quest: words.next().map(quest).transpose()?,
         })),
+        Some("book") => Ok(Command::User(UserCommand::Book)),
         Some("check") => {
             let quest = quest_value(words, "quest")?;
             let task = words
@@ -318,6 +323,7 @@ fn parse_admin<'a>(words: &mut impl Iterator<Item = &'a str>) -> Result<Command,
             }))
         }
         Some("party_list") => Ok(Command::Admin(AdminCommand::PartyList)),
+        Some("demo" | "init_demo") => Ok(Command::Admin(AdminCommand::Demo)),
         Some("debug_book") => Ok(Command::Admin(AdminCommand::DebugBook)),
         Some(other) => Err(CommandError::UnknownSubcommand {
             name: other.to_owned(),
@@ -447,6 +453,10 @@ mod tests {
                 task: Some(1)
             })
         );
+        assert_eq!(
+            parse("/bq_user book").unwrap(),
+            Command::User(UserCommand::Book)
+        );
         assert!(matches!(
             parse("/bq_user claim 1steel many"),
             Err(CommandError::InvalidArgument { name: "choice", .. })
@@ -481,6 +491,14 @@ mod tests {
         assert_eq!(
             parse("/bq_admin debug_book").unwrap(),
             Command::Admin(AdminCommand::DebugBook)
+        );
+        assert_eq!(
+            parse("/bq_admin demo").unwrap(),
+            Command::Admin(AdminCommand::Demo)
+        );
+        assert_eq!(
+            parse("/bq_admin init_demo").unwrap(),
+            Command::Admin(AdminCommand::Demo)
         );
     }
 

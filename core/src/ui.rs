@@ -504,6 +504,8 @@ pub struct QuestDetailView {
     pub title: String,
     /// The body.
     pub description: String,
+    /// The quests that must come first, as clickable links.
+    pub prerequisites: Vec<QuestId>,
     /// The persisted status.
     pub status: QuestStatus,
     /// The visual state.
@@ -583,6 +585,7 @@ impl QuestDetailView {
             quest: quest.id.clone(),
             title: quest.title.clone(),
             description: quest.description.clone(),
+            prerequisites: quest.requires.clone(),
             status,
             visual: visual_state(progress, quest),
             tasks,
@@ -628,6 +631,11 @@ pub enum DetailAction {
         /// The option index.
         choice: usize,
     },
+    /// Open the detail panel of a linked quest.
+    OpenQuest {
+        /// The quest to open.
+        quest: QuestId,
+    },
 }
 
 /// One clickable rectangle and what a click there asks for.
@@ -646,6 +654,10 @@ pub struct DetailHit {
 pub enum DetailRowKind {
     /// The wrapped description block.
     Description,
+    /// The "Prerequisites" section title.
+    PrerequisitesHeader,
+    /// Prerequisite row `index`.
+    Prerequisite(usize),
     /// The "Tasks" section title.
     TasksHeader,
     /// Task row `index`.
@@ -733,6 +745,27 @@ pub fn detail_layout(detail: &QuestDetailView, panel: Rect, scroll: i32) -> Deta
         kind: DetailRowKind::Description,
     });
     y += description_h + 4;
+
+    if !detail.prerequisites.is_empty() {
+        rows.push(DetailRow {
+            rect: Rect::new(
+                panel.x + DETAIL_PAD,
+                content_top + y,
+                inner_w,
+                DETAIL_SECTION,
+            ),
+            kind: DetailRowKind::PrerequisitesHeader,
+        });
+        y += DETAIL_SECTION;
+        for index in 0..detail.prerequisites.len() {
+            rows.push(DetailRow {
+                rect: Rect::new(panel.x + DETAIL_PAD, content_top + y, inner_w, DETAIL_ROW),
+                kind: DetailRowKind::Prerequisite(index),
+            });
+            y += DETAIL_ROW;
+        }
+        y += 4;
+    }
 
     if !detail.tasks.is_empty() {
         rows.push(DetailRow {
@@ -823,6 +856,14 @@ pub fn detail_layout(detail: &QuestDetailView, panel: Rect, scroll: i32) -> Deta
             .rect
             .intersects(&Rect::new(panel.x, content_top, panel.w, viewport_h));
         let action = match row.kind {
+            DetailRowKind::Prerequisite(index) => {
+                detail
+                    .prerequisites
+                    .get(index)
+                    .map(|quest| DetailAction::OpenQuest {
+                        quest: quest.clone(),
+                    })
+            }
             DetailRowKind::Task(index) => detail
                 .tasks
                 .get(index)
@@ -1938,6 +1979,26 @@ mod tests {
         assert_eq!(clamp_tooltip((190, 95), (50, 20), screen), (150, 80));
         assert_eq!(clamp_tooltip((-8, -8), (10, 10), screen), (0, 0));
         assert_eq!(clamp_tooltip((0, 0), (400, 400), screen), (0, 0));
+    }
+
+    #[test]
+    fn a_prerequisite_is_a_clickable_link_in_the_detail_panel() {
+        let (book, _engine) = book();
+        let mut progress = Progress::new();
+        progress.ensure(&book);
+        let detail = QuestDetailView::build(&book, &progress, &qid("b"), None, None).unwrap();
+        assert_eq!(detail.prerequisites, vec![qid("a")]);
+        let panel = Rect::new(0, 0, 320, 320);
+        let layout = detail_layout(&detail, panel, 0);
+        let row = layout
+            .rows
+            .iter()
+            .find(|row| row.kind == DetailRowKind::Prerequisite(0))
+            .expect("a prerequisite row");
+        assert_eq!(
+            detail_action_at(&layout, row.rect.center()),
+            Some(DetailAction::OpenQuest { quest: qid("a") })
+        );
     }
 
     #[test]

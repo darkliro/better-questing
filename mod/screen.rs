@@ -19,7 +19,7 @@
 use std::sync::Mutex;
 
 use mod_api::{
-    Button, Checkbox, ClientHost, CycleButton, DrawContext, MultiLineTextWidget,
+    Button, Checkbox, ClientHost, CycleButton, DrawContext, Identifier, MultiLineTextWidget,
     ScreenInitPostEvent, ScreenRenderPostEvent, ScreenWidget, ScreenWidgetId, ScreenWidgets,
     ScrollPanel, SelectionList, StringWidget, Text, TextField,
 };
@@ -94,28 +94,62 @@ fn panes(layout: &Layout, show_detail: bool) -> ([f32; 4], [f32; 4]) {
     (graph, detail)
 }
 
+/// The gap between two toolbar controls, in GUI pixels.
+const BAR_GAP: f32 = 4.0;
+
+/// The strip above the graph that holds the chapter title and its status line.
+const GRAPH_HEADER: f32 = 30.0;
+
 fn layout(width: f32, height: f32) -> Layout {
     let width = width.max(240.0);
     let height = height.max(180.0);
     let panel = [8.0, 8.0, width - 16.0, height - 16.0];
     let top = panel[1] + 8.0;
     let row = 20.0;
-    let gap = 8.0;
     let left = panel[0] + 8.0;
     let right = panel[0] + panel[2] - 8.0;
-    // The right-hand cluster is anchored to the panel's right edge, so it never moves with the
-    // window; the left-hand one takes what is left, shrinking the search field and then `Fit`.
-    let close = [right - 80.0, top, 80.0, row];
-    let party = [close[0] - gap - 80.0, top, 80.0, row];
-    let detect = [party[0] - gap - 76.0, top, 76.0, row];
-    let claim_all = [detect[0] - gap - 82.0, top, 82.0, row];
-    let spare = (claim_all[0] - gap - left).max(0.0);
-    let field_width = (spare * 0.42).clamp(0.0, 200.0);
-    let search = [left, top, field_width, row];
-    let filter = [left + field_width + gap, top, 96.0, row];
-    let fit_x = filter[0] + 96.0 + gap;
-    let fit_width = (claim_all[0] - gap - fit_x).clamp(0.0, 52.0);
-    let fit = [fit_x, top, fit_width, row];
+    // The right-hand cluster is anchored to the panel's right edge. Its buttons shrink with the
+    // window so the left-hand search/filter/Fit group always gets a real share of the row.
+    let compact = ((width - 40.0) / 480.0).clamp(0.4, 1.0);
+    let button = (40.0 + 18.0 * compact).clamp(36.0, 58.0);
+    let close = [right - button, top, button, row];
+    let party = [close[0] - BAR_GAP - button, top, button, row];
+    let detect = [party[0] - BAR_GAP - button, top, button, row];
+    let claim_width = (button + 8.0).clamp(44.0, 66.0);
+    let claim_all = [detect[0] - BAR_GAP - claim_width, top, claim_width, row];
+
+    // Left cluster: Search, the filter cycle button and Fit share what the right cluster left.
+    // `Fit` is dropped first, then the search field and the filter split the remainder, so no
+    // control is ever drawn over another and nothing is clipped at the panel edge.
+    let available = (claim_all[0] - BAR_GAP - left).max(0.0);
+    let wanted_search = 96.0;
+    let wanted_filter = 76.0;
+    let fit_width = 28.0;
+    let (search_width, filter_width, fit_width) =
+        if available >= wanted_search + BAR_GAP + wanted_filter + BAR_GAP + fit_width {
+            let rest = available - fit_width - BAR_GAP;
+            (
+                (rest - BAR_GAP - wanted_filter).clamp(0.0, 200.0),
+                wanted_filter,
+                fit_width,
+            )
+        } else if available >= wanted_search + BAR_GAP + wanted_filter {
+            (
+                (available - BAR_GAP - wanted_filter).clamp(0.0, 200.0),
+                wanted_filter,
+                0.0,
+            )
+        } else if available > BAR_GAP {
+            let rest = available - BAR_GAP;
+            let search = (rest * 0.45).max(0.0);
+            (search, (rest - search).max(0.0), 0.0)
+        } else {
+            (available.max(0.0), 0.0, 0.0)
+        };
+    let search = [left, top, search_width, row];
+    let filter = [left + search_width + BAR_GAP, top, filter_width, row];
+    let fit = [filter[0] + filter_width + BAR_GAP, top, fit_width, row];
+
     let list_width = (panel[2] * 0.32).clamp(150.0, 280.0);
     Layout {
         panel,
@@ -135,6 +169,11 @@ fn layout(width: f32, height: f32) -> Layout {
             panel[3] - 56.0,
         ],
     }
+}
+
+/// Whether a toolbar rectangle is actually mounted and drawn.
+fn visible(rect: [f32; 4]) -> bool {
+    rect[2] > 0.5 && rect[3] > 0.5
 }
 
 fn party_layout(layout: &Layout) -> PartyLayout {
@@ -205,6 +244,8 @@ struct ScreenState {
     detail_rect: [f32; 4],
     mounted: Mounted,
     shown_revision: u64,
+    /// The chapter whose camera was last framed automatically.
+    fitted_chapter: Option<crate::id::ChapterId>,
     /// Bumped whenever the mounted tree is stale (tab switch, `Esc`, resize).
     epoch: u64,
     mounted_epoch: u64,
@@ -233,6 +274,7 @@ impl ScreenState {
             detail_rect,
             mounted: Mounted::default(),
             shown_revision: 0,
+            fitted_chapter: None,
             epoch: 0,
             mounted_epoch: 0,
             snapshot_requested: false,
@@ -253,6 +295,13 @@ impl ScreenState {
     fn relayout(&mut self) {
         let show_detail = self.tab == Tab::Quests && self.client.detail().is_some();
         let (graph, detail) = panes(&self.layout, show_detail);
+        // The chapter title and status line live above the canvas, never over a node.
+        let graph = [
+            graph[0],
+            graph[1] + GRAPH_HEADER,
+            graph[2],
+            (graph[3] - GRAPH_HEADER).max(0.0),
+        ];
         self.graph_rect = graph;
         self.detail_rect = detail;
         let view = Rect::new(
@@ -262,6 +311,12 @@ impl ScreenState {
             graph[3].max(0.0) as i32,
         );
         self.client.set_viewport(view);
+        // Frame the chapter the first time it is shown, and on every chapter switch. A manual
+        // pan or zoom on the same chapter survives later snapshots.
+        if self.client.synced() && self.fitted_chapter != self.client.ui.active_chapter {
+            self.client.apply(UiIntent::FitChapter);
+            self.fitted_chapter = self.client.ui.active_chapter.clone();
+        }
         let selected = self.client.detail().map(|detail| detail.quest);
         if selected != self.detail_for {
             self.detail_for = selected;
@@ -421,6 +476,18 @@ fn node_colors(state: QuestVisualState) -> (u32, u32) {
     }
 }
 
+/// The fallback mark painted in a node that has no item icon.
+fn status_glyph(state: QuestVisualState) -> (&'static str, u32) {
+    match state {
+        QuestVisualState::Locked => ("?", 0xFF9A9AA8),
+        QuestVisualState::Unlocked => ("!", 0xFFCFE4FF),
+        QuestVisualState::InProgress => ("…", 0xFFFFD24A),
+        QuestVisualState::Claimable => ("!", 0xFFFFF08A),
+        QuestVisualState::Completed => ("✓", 0xFF9AF0A4),
+        QuestVisualState::Repeatable => ("↻", 0xFFD6C0FF),
+    }
+}
+
 fn edge_color(state: EdgeState, dashed: bool) -> u32 {
     let color = match state {
         EdgeState::Locked => 0xFF4A4A52,
@@ -441,10 +508,11 @@ struct NodeDraw {
     rect: [f32; 4],
     fill: u32,
     border: u32,
-    title: String,
     icon: Option<String>,
     percent: u8,
+    status: QuestVisualState,
     selected: bool,
+    matched: bool,
     main: bool,
 }
 
@@ -452,6 +520,44 @@ struct NodeDraw {
 struct EdgeDraw {
     segments: Vec<[f32; 4]>,
     color: u32,
+}
+
+/// A horizontal 2-pixel segment between two x coordinates.
+fn hseg(x1: i32, x2: i32, y: i32) -> [f32; 4] {
+    let (a, b) = if x1 <= x2 { (x1, x2) } else { (x2, x1) };
+    [a as f32, (y - 1) as f32, (b - a) as f32, 2.0]
+}
+
+/// A vertical 2-pixel segment between two y coordinates.
+fn vseg(x: i32, y1: i32, y2: i32) -> [f32; 4] {
+    let (a, b) = if y1 <= y2 { (y1, y2) } else { (y2, y1) };
+    [(x - 1) as f32, a as f32, 2.0, (b - a) as f32]
+}
+
+/// Orthogonal routing between two projected node rectangles.
+///
+/// The edge leaves the side that faces its target, so right-to-left and bottom-to-top
+/// prerequisites keep their direction instead of collapsing into a zero-length segment.
+fn edge_segments(from: &Rect, to: &Rect) -> Vec<[f32; 4]> {
+    let (fcx, fcy) = from.center();
+    let (tcx, tcy) = to.center();
+    if (tcx - fcx).abs() >= (tcy - fcy).abs() {
+        let (sx, tx) = if tcx >= fcx {
+            (from.x + from.w, to.x)
+        } else {
+            (from.x, to.x + to.w)
+        };
+        let mid = (sx + tx) / 2;
+        vec![hseg(sx, mid, fcy), vseg(mid, fcy, tcy), hseg(mid, tx, tcy)]
+    } else {
+        let (sy, ty) = if tcy >= fcy {
+            (from.y + from.h, to.y)
+        } else {
+            (from.y, to.y + to.h)
+        };
+        let mid = (sy + ty) / 2;
+        vec![vseg(fcx, sy, mid), hseg(fcx, tcx, mid), vseg(tcx, mid, ty)]
+    }
 }
 
 /// The projected graph of one frame.
@@ -467,6 +573,7 @@ fn graph_frame() -> Option<GraphFrame> {
         let viewport: &CanvasViewport = state.client.viewport();
         let selected = state.client.ui.selected.clone();
         let filter = state.client.ui.filter.clone();
+        let filtering = !filter.text.is_empty() || !filter.statuses.is_empty();
         let mut positions = Vec::new();
         let mut nodes = Vec::new();
         for node in viewport
@@ -484,10 +591,11 @@ fn graph_frame() -> Option<GraphFrame> {
                 rect: [rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32],
                 fill,
                 border,
-                title: node.title.clone(),
                 icon: node.icon.as_ref().map(ToString::to_string),
                 percent: node.percent,
+                status: node.status,
                 selected: selected.as_ref() == Some(&node.id),
+                matched: filtering,
                 main: node.is_main,
             });
         }
@@ -499,19 +607,7 @@ fn graph_frame() -> Option<GraphFrame> {
             let Some((_, to)) = positions.iter().find(|(id, _)| id == &edge.to) else {
                 continue;
             };
-            let (sx, sy) = (from.x + from.w, from.y + from.h / 2);
-            let (tx, ty) = (to.x, to.y + to.h / 2);
-            let mid = (sx + tx) / 2;
-            let segments = vec![
-                [sx as f32, (sy - 1) as f32, (mid - sx).max(0) as f32, 2.0],
-                [
-                    (mid - 1) as f32,
-                    sy.min(ty) as f32,
-                    2.0,
-                    (ty - sy).unsigned_abs() as f32,
-                ],
-                [mid as f32, (ty - 1) as f32, (tx - mid).max(0) as f32, 2.0],
-            ];
+            let segments = edge_segments(from, to);
             edges.push(EdgeDraw {
                 segments,
                 color: edge_color(edge.state, edge.style == crate::ui::EdgeStyle::Dashed),
@@ -537,7 +633,13 @@ fn short_title(text: &str, width: f32) -> String {
     out
 }
 
-fn paint_graph(draw: &mut dyn DrawContext, view: Rect, nodes: &[NodeDraw], edges: &[EdgeDraw]) {
+fn paint_graph(
+    host: &dyn ClientHost,
+    draw: &mut dyn DrawContext,
+    view: Rect,
+    nodes: &[NodeDraw],
+    edges: &[EdgeDraw],
+) {
     draw.draw_menu_background_with_piping(
         [view.x as f32, view.y as f32, view.w as f32, view.h as f32],
         false,
@@ -562,20 +664,42 @@ fn paint_graph(draw: &mut dyn DrawContext, view: Rect, nodes: &[NodeDraw], edges
             scoped.fill([x, y + h - 1.0, w, 1.0], border);
             scoped.fill([x, y, 1.0, h], border);
             scoped.fill([x + w - 1.0, y, 1.0, h], border);
-            if let Some(icon) = &node.icon {
-                let _ = scoped.sprite_inscribed(
-                    icon,
-                    [x + 4.0, y + 4.0, (w - 8.0).max(1.0), (h - 12.0).max(1.0)],
+            // A search or filter match gets a gold top edge so the remaining nodes stand out.
+            if node.matched {
+                scoped.fill([x + 1.0, y + 1.0, (w - 2.0).max(1.0), 2.0], 0xFFFF_D24A);
+            }
+            // The node is too small for a readable title: paint the quest's item icon, or a
+            // status mark when it has none. The full title and task counts are in the tooltip.
+            let inner = [x + 3.0, y + 3.0, (w - 6.0).max(1.0), (h - 8.0).max(1.0)];
+            let item = node
+                .icon
+                .as_deref()
+                .and_then(|icon| Identifier::parse(icon).ok())
+                .and_then(|id| host.item_key(&id));
+            let painted = item.is_some_and(|key| {
+                let side = inner[2].min(inner[3]);
+                scoped.item(
+                    key,
+                    [
+                        inner[0] + (inner[2] - side) / 2.0,
+                        inner[1] + (inner[3] - side) / 2.0,
+                    ],
+                    side,
+                )
+            });
+            if !painted {
+                let (glyph, colour) = status_glyph(node.status);
+                let width = scoped.text_width(glyph);
+                scoped.text(
+                    glyph,
+                    [
+                        x + ((w - width) / 2.0).max(1.0),
+                        y + (h - 10.0).max(1.0) / 2.0,
+                    ],
+                    colour,
+                    true,
                 );
             }
-            let title = short_title(&node.title, w - 4.0);
-            let width = scoped.text_width(&title);
-            scoped.text(
-                &title,
-                [x + ((w - width) / 2.0).max(2.0), y + h - 10.0],
-                0xFFF0_F0F0,
-                false,
-            );
             if node.percent > 0 {
                 scoped.fill(
                     [
@@ -613,7 +737,7 @@ impl ScreenWidget for GraphWidget {
 
     fn render(
         &mut self,
-        _host: &dyn ClientHost,
+        host: &dyn ClientHost,
         draw: &mut dyn DrawContext,
         mouse: [f32; 2],
         _hovered: bool,
@@ -623,7 +747,7 @@ impl ScreenWidget for GraphWidget {
         let Some((view, nodes, edges, _)) = graph_frame() else {
             return;
         };
-        paint_graph(draw, view, &nodes, &edges);
+        paint_graph(host, draw, view, &nodes, &edges);
         let point = (mouse[0] as i32, mouse[1] as i32);
         let hover = with_state(|state| {
             let canvas = state.client.canvas()?;
@@ -778,6 +902,7 @@ fn intent_for(action: DetailAction) -> UiIntent {
         DetailAction::Claim { quest, choice } => UiIntent::ClaimReward { quest, choice },
         DetailAction::CheckTask { quest, task } => UiIntent::ToggleCheckbox { quest, task },
         DetailAction::Choice { quest, choice } => UiIntent::SelectChoice { quest, choice },
+        DetailAction::OpenQuest { quest } => UiIntent::SelectQuest(quest),
     }
 }
 
@@ -860,6 +985,20 @@ fn paint_detail(
                 match row.kind {
                     DetailRowKind::Description => {
                         // Painted after the panel, where the borrowed host is in reach.
+                    }
+                    DetailRowKind::PrerequisitesHeader => {
+                        scoped.text("Prerequisites", [x, y], 0xFFFF_D24A, true);
+                    }
+                    DetailRowKind::Prerequisite(index) => {
+                        let Some(quest) = detail.prerequisites.get(index) else {
+                            continue;
+                        };
+                        scoped.text(
+                            &short_title(&format!("-> {quest}"), row.rect.w as f32 - 8.0),
+                            [x, y],
+                            0xFF9F_C8FF,
+                            false,
+                        );
                     }
                     DetailRowKind::TasksHeader => {
                         scoped.text("Tasks", [x, y], 0xFFFF_D24A, true);
@@ -1103,59 +1242,70 @@ fn mount(widgets: &mut dyn ScreenWidgets, data: &MountData) -> Mounted {
 
     let top = |widgets: &mut dyn ScreenWidgets, mounted: &mut Mounted| {
         if data.tab == Tab::Quests {
-            let search = TextField::new(layout.search, 64)
-                .value(data.search.clone())
-                .hint(Text::literal("Search quests"))
-                .on_change(|value, _host| {
-                    with_state(|state| {
-                        state.client.set_search(value);
+            if visible(layout.search) {
+                let search = TextField::new(layout.search, 64)
+                    .value(data.search.clone())
+                    .hint(Text::literal("Search quests"))
+                    .on_change(|value, _host| {
+                        with_state(|state| {
+                            state.client.set_search(value);
+                        });
                     });
-                });
-            mounted.owned.push(widgets.add_text_field(search));
+                mounted.owned.push(widgets.add_text_field(search));
+            }
 
-            let values = FILTER_LABELS
-                .iter()
-                .map(|label| Text::literal(*label))
-                .collect::<Vec<_>>();
-            let mut filter = CycleButton::new(layout.filter, values).on_change(|index, _host| {
-                with_state(|state| {
-                    state.client.set_filter(index);
-                });
-            });
-            filter.set_index(data.filter.min(FILTER_LABELS.len() - 1));
-            let id = widgets.add_widget(Box::new(filter));
-            mounted.owned.push(id);
-            mounted.filter = Some(id);
-
-            mounted.owned.push(widgets.add_button(Button::new(
-                layout.fit,
-                Text::literal("Fit"),
-                |_button, _host| {
-                    with_state(|state| {
-                        state.client.apply(UiIntent::FitChapter);
+            if visible(layout.filter) {
+                let values = FILTER_LABELS
+                    .iter()
+                    .map(|label| Text::literal(*label))
+                    .collect::<Vec<_>>();
+                let mut filter =
+                    CycleButton::new(layout.filter, values).on_change(|index, _host| {
+                        with_state(|state| {
+                            state.client.set_filter(index);
+                        });
                     });
-                },
-            )));
-            mounted.owned.push(widgets.add_button(Button::new(
-                layout.detect,
-                Text::literal("Detect"),
-                |_button, host| {
-                    let effects = with_state(|state| {
-                        state.client.apply(UiIntent::RequestDetect { quest: None })
-                    })
-                    .unwrap_or_default();
-                    send_effects(host, effects);
-                },
-            )));
-            mounted.owned.push(widgets.add_button(Button::new(
-                layout.claim_all,
-                Text::literal("Claim all"),
-                |_button, host| {
-                    let effects = with_state(|state| state.client.apply(UiIntent::ClaimAll))
+                filter.set_index(data.filter.min(FILTER_LABELS.len() - 1));
+                let id = widgets.add_widget(Box::new(filter));
+                mounted.owned.push(id);
+                mounted.filter = Some(id);
+            }
+
+            if visible(layout.fit) {
+                mounted.owned.push(widgets.add_button(Button::new(
+                    layout.fit,
+                    Text::literal("Fit"),
+                    |_button, _host| {
+                        with_state(|state| {
+                            state.client.apply(UiIntent::FitChapter);
+                        });
+                    },
+                )));
+            }
+            if visible(layout.detect) {
+                mounted.owned.push(widgets.add_button(Button::new(
+                    layout.detect,
+                    Text::literal("Detect"),
+                    |_button, host| {
+                        let effects = with_state(|state| {
+                            state.client.apply(UiIntent::RequestDetect { quest: None })
+                        })
                         .unwrap_or_default();
-                    send_effects(host, effects);
-                },
-            )));
+                        send_effects(host, effects);
+                    },
+                )));
+            }
+            if visible(layout.claim_all) {
+                mounted.owned.push(widgets.add_button(Button::new(
+                    layout.claim_all,
+                    Text::literal("Claim all"),
+                    |_button, host| {
+                        let effects = with_state(|state| state.client.apply(UiIntent::ClaimAll))
+                            .unwrap_or_default();
+                        send_effects(host, effects);
+                    },
+                )));
+            }
         }
 
         mounted.owned.push(widgets.add_button(Button::new(
@@ -1341,11 +1491,8 @@ fn mount_party(widgets: &mut dyn ScreenWidgets, data: &MountData, mounted: &mut 
             layout.primary,
             Text::literal("Invite"),
             |_button, host| {
-                let player = with_state(|state| {
-                    let name = state.party_player.trim().to_owned();
-                    name
-                })
-                .unwrap_or_default();
+                let player =
+                    with_state(|state| state.party_player.trim().to_owned()).unwrap_or_default();
                 if player.is_empty() {
                     return;
                 }
@@ -1641,6 +1788,7 @@ struct Paint {
     tooltip: Option<(String, String, u32, u32)>,
     tooltip_at: (i32, i32),
     body: [f32; 4],
+    graph: [f32; 4],
     list: [f32; 4],
     empty: Option<String>,
 }
@@ -1656,16 +1804,23 @@ pub fn on_render(event: &mut ScreenRenderPostEvent<'_>) {
     let Some(paint) = with_state(|state| {
         state.layout = screen_layout;
         state.relayout();
+        let error = state
+            .client
+            .error
+            .as_ref()
+            .map(|(code, message)| format!("{code}: {message}"));
         Paint {
             synced: state.client.synced(),
             title: state.client.active_chapter_title().to_owned(),
-            status: state.client.sync_status(),
+            // A server error is painted once, in its own red line; the grey status line keeps
+            // the counters instead of repeating the same string.
+            status: if error.is_some() {
+                String::new()
+            } else {
+                state.client.sync_status()
+            },
             tab: state.tab,
-            error: state
-                .client
-                .error
-                .as_ref()
-                .map(|(code, message)| format!("{code}: {message}")),
+            error,
             tooltip: state.hover.clone().and_then(|id| {
                 state.client.canvas().and_then(|canvas| {
                     canvas.node(&id).map(|node| {
@@ -1679,11 +1834,10 @@ pub fn on_render(event: &mut ScreenRenderPostEvent<'_>) {
                 })
             }),
             tooltip_at: state.tooltip_at,
-            body: state.graph_rect,
+            body: state.layout.body,
+            graph: state.graph_rect,
             list: state.layout.list,
-            empty: if state.tab != Tab::Quests {
-                None
-            } else if !state.client.synced() {
+            empty: if state.tab != Tab::Quests || !state.client.synced() {
                 None
             } else if state.client.chapters().is_empty() {
                 Some("This quest book has no chapters.".to_owned())
@@ -1725,20 +1879,33 @@ pub fn on_render(event: &mut ScreenRenderPostEvent<'_>) {
     );
 
     if paint.tab == Tab::Quests {
-        if !paint.synced {
-            draw.text(
-                "The quest book is not synchronized yet — waiting for the server snapshot…",
-                [paint.body[0] + 8.0, paint.body[1] + 8.0],
-                0xFFFF_E0A0,
-                true,
-            );
-        } else {
+        // The header strip sits above `graph_rect`, so no node is ever painted over the text.
+        if paint.synced {
             draw.text(
                 &paint.title,
                 [paint.body[0] + 4.0, paint.body[1] + 4.0],
                 0xFFFF_FFFF,
                 true,
             );
+        }
+        if let Some(error) = &paint.error {
+            draw.text(
+                error,
+                [
+                    paint.body[0] + 4.0,
+                    paint.body[1] + if paint.synced { 16.0 } else { 4.0 },
+                ],
+                0xFFFF_8080,
+                true,
+            );
+        } else if !paint.synced {
+            draw.text(
+                "Waiting for the server snapshot… (/bq_admin demo or /bq_admin import_gtnh <file>)",
+                [paint.body[0] + 4.0, paint.body[1] + 4.0],
+                0xFFFF_E0A0,
+                true,
+            );
+        } else {
             draw.text(
                 &paint.status,
                 [paint.body[0] + 4.0, paint.body[1] + 16.0],
@@ -1749,7 +1916,7 @@ pub fn on_render(event: &mut ScreenRenderPostEvent<'_>) {
         if let Some(empty) = &paint.empty {
             draw.text(
                 empty,
-                [paint.body[0] + 8.0, paint.body[1] + 34.0],
+                [paint.graph[0] + 8.0, paint.graph[1] + 4.0],
                 0xFFFF_E0A0,
                 true,
             );
@@ -1765,14 +1932,6 @@ pub fn on_render(event: &mut ScreenRenderPostEvent<'_>) {
         );
     }
     let _ = paint.list;
-    if let Some(error) = &paint.error {
-        draw.text(
-            error,
-            [paint.body[0] + 8.0, paint.body[1] + 48.0],
-            0xFFFF_8080,
-            false,
-        );
-    }
 
     if let Some((title, status, done, total)) = &paint.tooltip {
         let first = format!("{title}  [{status}]");
@@ -1955,9 +2114,15 @@ mod tests {
                 choice: Some(1)
             }),
             UiIntent::ClaimReward {
-                quest,
+                quest: quest.clone(),
                 choice: Some(1)
             }
+        );
+        assert_eq!(
+            intent_for(DetailAction::OpenQuest {
+                quest: quest.clone()
+            }),
+            UiIntent::SelectQuest(quest)
         );
     }
 
@@ -2068,7 +2233,7 @@ mod tests {
 
     #[test]
     fn the_chapter_selection_list_tracks_the_active_chapter() {
-        let labels = vec!["One".to_owned(), "Two".to_owned()];
+        let labels = ["One".to_owned(), "Two".to_owned()];
         let entries = labels
             .iter()
             .map(|label| Text::literal(label.clone()))
@@ -2187,6 +2352,92 @@ mod tests {
                 assert!(r.x + r.w <= body.x + body.w + 1);
             }
         }
+    }
+
+    #[test]
+    fn the_toolbar_never_overlaps_from_360_to_1280_gui_pixels() {
+        for width in [360.0, 480.0, 520.0, 800.0, 1280.0] {
+            let l = layout(width, 350.0);
+            let panel = Rect::new(
+                l.panel[0] as i32,
+                l.panel[1] as i32,
+                l.panel[2] as i32,
+                l.panel[3] as i32,
+            );
+            let mut bar = [
+                l.search,
+                l.filter,
+                l.fit,
+                l.claim_all,
+                l.detect,
+                l.party,
+                l.close,
+            ]
+            .into_iter()
+            .filter(|rect| visible(*rect))
+            .collect::<Vec<_>>();
+            bar.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            for rect in &bar {
+                assert!(
+                    rect[0] >= l.panel[0]
+                        && rect[1] >= l.panel[1]
+                        && rect[0] + rect[2] <= l.panel[0] + l.panel[2] + 0.01
+                        && rect[1] + rect[3] <= l.panel[1] + l.panel[3] + 0.01,
+                    "{rect:?} escapes the panel at {width}"
+                );
+            }
+            for pair in bar.windows(2) {
+                assert!(
+                    pair[0][0] + pair[0][2] <= pair[1][0] + 0.01,
+                    "{:?} overlaps {:?} at {width}",
+                    pair[0],
+                    pair[1]
+                );
+            }
+            let _ = panel;
+        }
+        // The reported 520x350 view (1040x700 at GUI scale 2) keeps every control usable.
+        let l = layout(520.0, 350.0);
+        for (name, rect) in [
+            ("search", l.search),
+            ("filter", l.filter),
+            ("fit", l.fit),
+            ("claim_all", l.claim_all),
+            ("detect", l.detect),
+            ("party", l.party),
+            ("close", l.close),
+        ] {
+            assert!(rect[2] >= 28.0, "{name} collapsed to {} px", rect[2]);
+        }
+        // At 360 the search field and filter still exist; Fit is the one that gives way.
+        let small = layout(360.0, 350.0);
+        assert!(visible(small.search) && visible(small.filter));
+        assert!(!visible(small.fit));
+    }
+
+    #[test]
+    fn the_chapter_header_is_reserved_above_the_graph() {
+        let state = state_with(synced_client());
+        let body = state.layout.body;
+        assert!(
+            state.graph_rect[1] >= body[1] + GRAPH_HEADER,
+            "the graph starts below the title strip"
+        );
+        assert!(state.graph_rect[1] + state.graph_rect[3] <= body[1] + body[3] + 0.01);
+        let canvas = state.client.canvas().expect("canvas");
+        let centre = state
+            .client
+            .viewport()
+            .world_to_screen(canvas.bounds.center())
+            .expect("projected chapter bounds");
+        let graph_centre = (
+            state.graph_rect[0] as i32 + state.graph_rect[2] as i32 / 2,
+            state.graph_rect[1] as i32 + state.graph_rect[3] as i32 / 2,
+        );
+        assert!(
+            (centre.0 - graph_centre.0).abs() <= 3 && (centre.1 - graph_centre.1).abs() <= 3,
+            "the first snapshot centres the chapter: bounds {centre:?}, graph {graph_centre:?}"
+        );
     }
 
     #[test]

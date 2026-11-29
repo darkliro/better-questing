@@ -27,6 +27,7 @@ core/                 MIT crate, the whole tested implementation
   src/net.rs          C2S/S2C messages + versioned quest-book packets
   src/commands.rs     /bq_user and /bq_admin parsing
   src/ui.rs           view models, viewport, filters, UiState/UiIntent/UiEffect
+  src/demo.rs         the bundled two-chapter book `/bq_admin demo` writes
   tests/flow.rs       end-to-end headless scenarios
 mod/                  manifest, assets and the real mod_api adapter
   native.rs           hooks, commands, attachments, claims, screen seam
@@ -83,6 +84,7 @@ substitution, returned to the host for execution), `scoreboard`, `loot`, and
 /bq_user claimall
 /bq_user detect [quest]
 /bq_user check <quest> [task]
+/bq_user book
 /bq_user party create [perplayer|sharedonce] | invite <player> | join <id>
         | accept | decline <id> | leave | kick <player> | info
         | rename <name> | transfer <player> | disband
@@ -91,9 +93,16 @@ substitution, returned to the host for execution), `scoreboard`, `loot`, and
 /bq_admin reset <player> [quest|all]
 /bq_admin claim_reset <player> <quest>
 /bq_admin import_gtnh <relative-path>
+/bq_admin demo
 /bq_admin party_list
 /bq_admin debug_book
 ```
+
+`/bq_admin demo` writes and loads a two-chapter sample book (checkbox, retrieval, crafting,
+block-break and meeting tasks, with item and choice rewards) straight into
+`<world>/better_questing/DefaultQuests.json`, so a fresh world shows the whole screen in one
+command. `/bq_admin import_gtnh` resolves its relative path under the same world folder, not
+under the server's working directory.
 
 `/bq_admin` requires an operator. `import_gtnh` refuses absolute paths, `..`,
 empty segments and Windows separators, backs up the previous book, writes the
@@ -134,6 +143,30 @@ never silent drops. Any quest whose tasks are all unknown keeps a review task.
 | `entity_interact` | available | interact entity/item |
 | `server_tick` | available | throttled location + meeting scan |
 | Scrolling list + clipping | **upstream** | #5437, #1173 |
+
+## Quick start (dev client)
+
+`packaging/dev_run.sh` builds the package, points `cargo sunrise-mod` at a local checkout of
+the pinned Sunrise commit, and launches the game with the mod:
+
+```sh
+export SUNRISE_RESOURCES="$HOME/.local/share/sunrise-client/26.3"
+export SUNRISE_CHECKOUT="$HOME/sunrise-test"   # checked out at mod/sunrise-mod.toml's pin
+python3 packaging/build_smod.py --sdk-dir "$SUNRISE_CHECKOUT" --build  # package only
+packaging/dev_run.sh -- --render-distance 4                             # build + play
+```
+
+The script exports `CARGO_TARGET_DIR`, `RUSTUP_TOOLCHAIN=1.99.1`, `SUNRISE_SDK_BASE` and
+`SUNRISE_SDK_TRUSTED_KEY` (`<sdk-base>/developer-key.pub`), then runs
+`cargo sunrise-mod run --resources <client-resources>`. The first run builds the developer SDK
+for the pinned commit; later runs reuse it. `SUNRISE_SDK_BASE` and
+`SUNRISE_SDK_TRUSTED_KEY` are only needed by an unpublished Sunrise build: when the release
+exists, `cargo sunrise-mod build` fetches it normally.
+
+In game, `/bq_admin demo` loads the sample book, `B` opens the screen and `/bq_user book` grants
+the right-click item. Import paths are relative to the **world folder**
+(`<world>/better_questing/DefaultQuests.json`); `dist/` is cleaned of old versions on every run,
+so edits in `core/` and `mod/` always reach the next package.
 
 ## Build and test
 
