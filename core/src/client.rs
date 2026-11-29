@@ -13,7 +13,10 @@ use crate::id::{PlayerId, QuestId};
 use crate::model::QuestBook;
 use crate::net::{PROTOCOL_VERSION, QuestSnapshotBook, ServerQuestPacket};
 use crate::party::PartyInfo;
-use crate::ui::{ChapterListView, PartyView, Rect, UiEffect, UiIntent, UiState};
+use crate::ui::{
+    CanvasViewport, ChapterCanvasView, ChapterListView, PartyView, QuestDetailView, Rect, UiEffect,
+    UiIntent, UiState,
+};
 
 /// The counters the screen shows for the active chapter.
 #[non_exhaustive]
@@ -355,6 +358,36 @@ impl ClientQuestState {
     /// Whether the filter currently hides anything.
     pub fn filtered(&self) -> bool {
         !self.ui.filter.text.is_empty() || !self.ui.filter.statuses.is_empty()
+    }
+
+    /// The active chapter's projected canvas, once a snapshot has arrived.
+    pub fn canvas(&self) -> Option<ChapterCanvasView> {
+        let (Some(book), Some(progress), Some(engine)) = (
+            self.book.as_ref(),
+            self.progress.as_ref(),
+            self.engine.as_ref(),
+        ) else {
+            return None;
+        };
+        self.ui.canvas(book, progress, engine)
+    }
+
+    /// The selected quest's projected detail panel.
+    pub fn detail(&self) -> Option<QuestDetailView> {
+        let (Some(book), Some(progress)) = (self.book.as_ref(), self.progress.as_ref()) else {
+            return None;
+        };
+        self.ui.detail(book, progress, None)
+    }
+
+    /// The current camera.
+    pub fn viewport(&self) -> &CanvasViewport {
+        &self.ui.viewport
+    }
+
+    /// Resize the camera's screen rectangle without moving the graph.
+    pub fn set_viewport(&mut self, view: Rect) {
+        self.ui.viewport.view = view;
     }
 
     fn refresh_ui(&mut self) {

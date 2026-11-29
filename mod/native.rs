@@ -35,8 +35,8 @@ use mod_api::{
     PayloadDirection, PayloadHandleError, PayloadId, PayloadProtocol, PickupXpEvent,
     PlayerAdvancementDoneEvent, PlayerChangedDimensionEvent, PlayerDestroyedBlockEvent,
     PlayerInventoryChangedEvent, PlayerLoggedInEvent, PlayerRef, RegisterCommandsEvent,
-    RightClickItemEvent, ScreenInitPostEvent, ScreenRenderPostEvent, ServerHost, ServerTickEvent,
-    Tag, Text,
+    RightClickItemEvent, ScreenInitPostEvent, ScreenRenderBackgroundEvent, ScreenRenderPostEvent,
+    ServerHost, ServerTickEvent, Tag, Text,
 };
 
 use crate::commands::{self, AdminCommand, Command as CoreCommand, UserCommand};
@@ -746,6 +746,15 @@ impl Hooks for BetterQuesting {
     fn screen_init_post(&self, host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
         let _ = host;
         crate::native::screen::on_screen_init(host, event);
+    }
+
+    fn screen_render_background(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut ScreenRenderBackgroundEvent<'_>,
+    ) {
+        let _ = host;
+        crate::native::screen::on_background(event.draw, event.screen);
     }
 
     fn screen_render_post(&self, host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {

@@ -723,6 +723,98 @@ impl PartyView {
     }
 }
 
+/// The distance, in GUI pixels, a press may travel before it becomes a drag.
+pub const DRAG_THRESHOLD: i32 = 4;
+
+/// What a finished press turned out to be.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DragOutcome {
+    /// The pointer never passed [`DRAG_THRESHOLD`]; treat it as a click at this point.
+    Click {
+        /// Where the press ended, in screen pixels.
+        at: (i32, i32),
+    },
+    /// The pointer moved far enough to be a drag; the click is consumed.
+    Dragged,
+}
+
+/// The thin state machine that tells a click apart from a canvas drag.
+///
+/// The renderer feeds pointer events here and only forwards the deltas it returns, so the same
+/// sequence of raw events always selects or pans the same way.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DragGesture {
+    start: (i32, i32),
+    last: (i32, i32),
+    held: bool,
+    moved: bool,
+}
+
+impl DragGesture {
+    /// Start a press at `at`.
+    pub fn begin(&mut self, at: (i32, i32)) {
+        self.start = at;
+        self.last = at;
+        self.held = true;
+        self.moved = false;
+    }
+
+    /// Whether a button is still held.
+    pub const fn is_held(self) -> bool {
+        self.held
+    }
+
+    /// Whether the press became a drag.
+    pub const fn is_dragging(self) -> bool {
+        self.moved
+    }
+
+    /// Feed one drag event. Returns the incremental pan once the threshold is crossed.
+    pub fn drag(&mut self, at: (i32, i32)) -> Option<(i32, i32)> {
+        if !self.held {
+            return None;
+        }
+        let travel = (at.0 - self.start.0).abs().max((at.1 - self.start.1).abs());
+        if !self.moved {
+            if travel <= DRAG_THRESHOLD {
+                self.last = at;
+                return None;
+            }
+            self.moved = true;
+        }
+        let delta = (at.0 - self.last.0, at.1 - self.last.1);
+        self.last = at;
+        if delta == (0, 0) { None } else { Some(delta) }
+    }
+
+    /// Finish the press, reporting whether it was a click.
+    pub fn end(&mut self, at: (i32, i32)) -> DragOutcome {
+        let moved = self.moved
+            || (at.0 - self.start.0).abs().max((at.1 - self.start.1).abs()) > DRAG_THRESHOLD;
+        self.held = false;
+        self.moved = false;
+        if moved {
+            DragOutcome::Dragged
+        } else {
+            DragOutcome::Click { at }
+        }
+    }
+}
+
+/// Clamp a tooltip's top-left so a `size` box stays fully inside `screen`.
+pub fn clamp_tooltip(desired: (i32, i32), size: (i32, i32), screen: Rect) -> (i32, i32) {
+    let min_x = screen.x;
+    let min_y = screen.y;
+    let max_x = screen.x + (screen.w - size.0.max(1)).max(0);
+    let max_y = screen.y + (screen.h - size.1.max(1)).max(0);
+    (
+        desired.0.clamp(min_x, max_x.max(min_x)),
+        desired.1.clamp(min_y, max_y.max(min_y)),
+    )
+}
+
 /// The graph camera.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1536,5 +1628,37 @@ mod tests {
         assert_eq!(canvas.edges[0].to, qid("b"));
         assert_eq!(canvas.edges[0].style, EdgeStyle::Dashed);
         assert_eq!(canvas.edges[0].state, EdgeState::Unlocked);
+    }
+
+    #[test]
+    fn a_small_move_stays_a_click_and_a_long_one_pans() {
+        let mut gesture = DragGesture::default();
+        gesture.begin((10, 10));
+        assert_eq!(gesture.drag((12, 11)), None);
+        assert_eq!(gesture.end((12, 11)), DragOutcome::Click { at: (12, 11) });
+        assert!(!gesture.is_held());
+
+        gesture.begin((10, 10));
+        assert_eq!(gesture.drag((11, 10)), None);
+        assert_eq!(gesture.drag((20, 10)), Some((9, 0)));
+        assert!(gesture.is_dragging());
+        assert_eq!(gesture.drag((22, 14)), Some((2, 4)));
+        assert_eq!(gesture.end((22, 14)), DragOutcome::Dragged);
+    }
+
+    #[test]
+    fn a_release_far_from_the_press_is_a_drag_even_without_move_events() {
+        let mut gesture = DragGesture::default();
+        gesture.begin((0, 0));
+        assert_eq!(gesture.end((0, DRAG_THRESHOLD + 1)), DragOutcome::Dragged);
+    }
+
+    #[test]
+    fn tooltips_are_clamped_inside_the_screen() {
+        let screen = Rect::new(0, 0, 200, 100);
+        assert_eq!(clamp_tooltip((10, 10), (50, 20), screen), (10, 10));
+        assert_eq!(clamp_tooltip((190, 95), (50, 20), screen), (150, 80));
+        assert_eq!(clamp_tooltip((-8, -8), (10, 10), screen), (0, 0));
+        assert_eq!(clamp_tooltip((0, 0), (400, 400), screen), (0, 0));
     }
 }
