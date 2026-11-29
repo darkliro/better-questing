@@ -596,6 +596,284 @@ impl QuestDetailView {
     }
 }
 
+/// One interactive target in the detail panel.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DetailAction {
+    /// Close the panel and clear the selection.
+    Close,
+    /// Ask the server to scan the inventory for this quest.
+    Detect {
+        /// The quest.
+        quest: QuestId,
+    },
+    /// Claim the quest's rewards, with the locally chosen option when it has one.
+    Claim {
+        /// The quest.
+        quest: QuestId,
+        /// The chosen option.
+        choice: Option<u32>,
+    },
+    /// Tick a checkbox task.
+    CheckTask {
+        /// The quest.
+        quest: QuestId,
+        /// The task index.
+        task: u32,
+    },
+    /// Pick a choice-reward option.
+    Choice {
+        /// The quest.
+        quest: QuestId,
+        /// The option index.
+        choice: usize,
+    },
+}
+
+/// One clickable rectangle and what a click there asks for.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetailHit {
+    /// Where the click counts.
+    pub rect: Rect,
+    /// What it means.
+    pub action: DetailAction,
+}
+
+/// What a non-interactive detail row shows.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetailRowKind {
+    /// The wrapped description block.
+    Description,
+    /// The "Tasks" section title.
+    TasksHeader,
+    /// Task row `index`.
+    Task(usize),
+    /// The "Rewards" section title.
+    RewardsHeader,
+    /// Reward row `index`.
+    Reward(usize),
+    /// Option `option` of choice reward `reward`.
+    Choice {
+        /// The reward index.
+        reward: usize,
+        /// The option index.
+        option: usize,
+    },
+    /// The Detect action button.
+    Detect,
+    /// The Claim action button.
+    Claim,
+}
+
+/// One visible row of the detail panel, already scrolled.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetailRow {
+    /// Where the row draws, after scrolling.
+    pub rect: Rect,
+    /// What it is.
+    pub kind: DetailRowKind,
+}
+
+/// The detail panel's geometry for one frame.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DetailLayout {
+    /// The panel.
+    pub panel: Rect,
+    /// The fixed header band.
+    pub header: Rect,
+    /// The fixed close button.
+    pub close: Rect,
+    /// The visible content band, under the header.
+    pub content: Rect,
+    /// The scrolled rows.
+    pub rows: Vec<DetailRow>,
+    /// The clickable targets.
+    pub hits: Vec<DetailHit>,
+    /// The unclamped scroll the content needs.
+    pub max_scroll: i32,
+    /// The scroll this layout was built with, already clamped.
+    pub scroll: i32,
+}
+
+/// The padding, header and row metrics of the detail panel, in GUI pixels.
+pub const DETAIL_HEADER: i32 = 22;
+/// The detail panel's inner padding.
+pub const DETAIL_PAD: i32 = 8;
+/// A task or reward row's height.
+pub const DETAIL_ROW: i32 = 16;
+/// A section title's height.
+pub const DETAIL_SECTION: i32 = 14;
+/// One wrapped description line's height.
+pub const DETAIL_LINE: i32 = 10;
+
+/// Lay the selected quest's detail panel out inside `panel`, scrolled by `scroll`.
+pub fn detail_layout(detail: &QuestDetailView, panel: Rect, scroll: i32) -> DetailLayout {
+    let inner_w = (panel.w - DETAIL_PAD * 2).max(1);
+    let close = Rect::new(panel.x + panel.w - 26, panel.y + 4, 18, 18);
+    let header = Rect::new(panel.x + DETAIL_PAD, panel.y + 4, (inner_w - 24).max(1), 14);
+    let content_top = panel.y + DETAIL_HEADER;
+
+    let chars = (inner_w / 6).max(8) as usize;
+    let description_lines = detail.description.chars().count().div_ceil(chars).max(1) as i32;
+    let description_h = description_lines * DETAIL_LINE + 6;
+
+    let mut rows = Vec::new();
+    let mut y = 0;
+    rows.push(DetailRow {
+        rect: Rect::new(
+            panel.x + DETAIL_PAD,
+            content_top + y,
+            inner_w,
+            description_h,
+        ),
+        kind: DetailRowKind::Description,
+    });
+    y += description_h + 4;
+
+    if !detail.tasks.is_empty() {
+        rows.push(DetailRow {
+            rect: Rect::new(
+                panel.x + DETAIL_PAD,
+                content_top + y,
+                inner_w,
+                DETAIL_SECTION,
+            ),
+            kind: DetailRowKind::TasksHeader,
+        });
+        y += DETAIL_SECTION;
+        for index in 0..detail.tasks.len() {
+            rows.push(DetailRow {
+                rect: Rect::new(panel.x + DETAIL_PAD, content_top + y, inner_w, DETAIL_ROW),
+                kind: DetailRowKind::Task(index),
+            });
+            y += DETAIL_ROW;
+        }
+        y += 4;
+    }
+
+    if !detail.rewards.is_empty() {
+        rows.push(DetailRow {
+            rect: Rect::new(
+                panel.x + DETAIL_PAD,
+                content_top + y,
+                inner_w,
+                DETAIL_SECTION,
+            ),
+            kind: DetailRowKind::RewardsHeader,
+        });
+        y += DETAIL_SECTION;
+        for (index, reward) in detail.rewards.iter().enumerate() {
+            rows.push(DetailRow {
+                rect: Rect::new(panel.x + DETAIL_PAD, content_top + y, inner_w, DETAIL_ROW),
+                kind: DetailRowKind::Reward(index),
+            });
+            y += DETAIL_ROW;
+            if reward.needs_choice {
+                for option in 0..reward.options.len() {
+                    rows.push(DetailRow {
+                        rect: Rect::new(
+                            panel.x + DETAIL_PAD + 10,
+                            content_top + y,
+                            inner_w - 10,
+                            DETAIL_ROW,
+                        ),
+                        kind: DetailRowKind::Choice {
+                            reward: index,
+                            option,
+                        },
+                    });
+                    y += DETAIL_ROW;
+                }
+            }
+        }
+        y += 4;
+    }
+
+    let action_w = ((inner_w - 8) / 2).max(40);
+    rows.push(DetailRow {
+        rect: Rect::new(panel.x + DETAIL_PAD, content_top + y, action_w, 20),
+        kind: DetailRowKind::Detect,
+    });
+    rows.push(DetailRow {
+        rect: Rect::new(
+            panel.x + DETAIL_PAD + action_w + 8,
+            content_top + y,
+            action_w,
+            20,
+        ),
+        kind: DetailRowKind::Claim,
+    });
+    y += 20 + DETAIL_PAD;
+
+    let viewport_h = (panel.h - DETAIL_HEADER).max(1);
+    let max_scroll = (y - viewport_h).max(0);
+    let scroll = scroll.clamp(0, max_scroll);
+
+    let mut hits = vec![DetailHit {
+        rect: close,
+        action: DetailAction::Close,
+    }];
+    for row in &mut rows {
+        row.rect.y -= scroll;
+        let visible = row
+            .rect
+            .intersects(&Rect::new(panel.x, content_top, panel.w, viewport_h));
+        let action = match row.kind {
+            DetailRowKind::Task(index) => detail
+                .tasks
+                .get(index)
+                .filter(|task| task.can_check)
+                .map(|task| DetailAction::CheckTask {
+                    quest: detail.quest.clone(),
+                    task: task.index,
+                }),
+            DetailRowKind::Choice { option, .. } => Some(DetailAction::Choice {
+                quest: detail.quest.clone(),
+                choice: option,
+            }),
+            DetailRowKind::Detect if detail.can_detect => Some(DetailAction::Detect {
+                quest: detail.quest.clone(),
+            }),
+            DetailRowKind::Claim if detail.can_claim => Some(DetailAction::Claim {
+                quest: detail.quest.clone(),
+                choice: detail.selected_choice.map(|choice| choice as u32),
+            }),
+            _ => None,
+        };
+        if visible && let Some(action) = action {
+            hits.push(DetailHit {
+                rect: row.rect,
+                action,
+            });
+        }
+    }
+
+    DetailLayout {
+        panel,
+        header,
+        close,
+        content: Rect::new(panel.x, content_top, panel.w, viewport_h),
+        rows,
+        hits,
+        max_scroll,
+        scroll,
+    }
+}
+
+/// The action a click at `point` triggers, if any.
+pub fn detail_action_at(layout: &DetailLayout, point: (i32, i32)) -> Option<DetailAction> {
+    layout
+        .hits
+        .iter()
+        .rev()
+        .find(|hit| hit.rect.contains(point))
+        .map(|hit| hit.action.clone())
+}
+
 fn task_label(task: &Task) -> String {
     match task {
         Task::Retrieval { items, .. } => {
@@ -1660,5 +1938,94 @@ mod tests {
         assert_eq!(clamp_tooltip((190, 95), (50, 20), screen), (150, 80));
         assert_eq!(clamp_tooltip((-8, -8), (10, 10), screen), (0, 0));
         assert_eq!(clamp_tooltip((0, 0), (400, 400), screen), (0, 0));
+    }
+
+    #[test]
+    fn the_detail_panel_scrolls_and_hit_tests_its_rows() {
+        let (book, _engine) = book();
+        let mut progress = Progress::new();
+        progress.ensure(&book);
+        let detail = QuestDetailView::build(&book, &progress, &qid("a"), None, None).unwrap();
+        let panel = Rect::new(0, 0, 300, 240);
+        let layout = detail_layout(&detail, panel, 0);
+        assert_eq!(layout.scroll, 0);
+        assert_eq!(
+            detail_action_at(&layout, layout.close.center()),
+            Some(DetailAction::Close)
+        );
+        let check = layout.hits.iter().find_map(|hit| match hit.action {
+            DetailAction::CheckTask { task, .. } => Some(task),
+            _ => None,
+        });
+        assert_eq!(check, Some(0), "a checkbox task is clickable");
+        assert!(
+            !layout
+                .hits
+                .iter()
+                .any(|hit| matches!(hit.action, DetailAction::Detect { .. })),
+            "a checkbox quest has nothing to detect"
+        );
+        assert!(
+            !layout
+                .hits
+                .iter()
+                .any(|hit| matches!(hit.action, DetailAction::Claim { .. })),
+            "the reward is not claimable yet"
+        );
+
+        let tiny = Rect::new(0, 0, 120, 80);
+        let scrolled = detail_layout(&detail, tiny, 10_000);
+        assert!(scrolled.max_scroll > 0);
+        assert_eq!(scrolled.scroll, scrolled.max_scroll);
+        assert!(scrolled.content.h > 0);
+    }
+
+    #[test]
+    fn a_choice_reward_offers_its_options_and_claims_the_selected_one() {
+        let (book, _engine) = book();
+        let mut progress = Progress::new();
+        progress.ensure(&book);
+        let id = qid("b");
+        if let Some(state) = progress.get_mut(&id) {
+            state.status = crate::engine::QuestStatus::Complete;
+        }
+        let panel = Rect::new(0, 0, 320, 400);
+        let detail = QuestDetailView::build(&book, &progress, &id, Some(1), None).unwrap();
+        assert!(detail.can_claim);
+        let layout = detail_layout(&detail, panel, 0);
+        let choices: Vec<usize> = layout
+            .hits
+            .iter()
+            .filter_map(|hit| match hit.action {
+                DetailAction::Choice { choice, .. } => Some(choice),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(choices, vec![0, 1]);
+        let claim = layout
+            .hits
+            .iter()
+            .find(|hit| matches!(hit.action, DetailAction::Claim { .. }))
+            .map(|hit| hit.action.clone());
+        assert_eq!(
+            claim,
+            Some(DetailAction::Claim {
+                quest: id.clone(),
+                choice: Some(1)
+            })
+        );
+        let option = layout
+            .hits
+            .iter()
+            .find(|hit| matches!(hit.action, DetailAction::Choice { choice: 1, .. }))
+            .map(|hit| hit.rect.center());
+        assert!(option.is_some());
+        assert_eq!(
+            detail_action_at(&layout, option.unwrap()),
+            Some(DetailAction::Choice {
+                quest: id,
+                choice: 1
+            })
+        );
     }
 }

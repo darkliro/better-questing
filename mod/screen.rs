@@ -21,8 +21,9 @@ use crate::client::{ClientQuestState, FILTER_LABELS};
 use crate::id::QuestId;
 use crate::net::{ClientQuestPacket, ServerQuestPacket};
 use crate::ui::{
-    CanvasViewport, DEFAULT_VIEW, DragGesture, DragOutcome, EdgeState, QuestVisualState, Rect,
-    UiEffect, UiIntent,
+    CanvasViewport, DEFAULT_VIEW, DetailAction, DetailLayout, DetailRowKind, DragGesture,
+    DragOutcome, EdgeState, QuestDetailView, QuestVisualState, Rect, UiEffect, UiIntent,
+    detail_action_at, detail_layout,
 };
 
 use crate::native::{MOD_ID, send_client_packet};
@@ -214,33 +215,28 @@ pub fn open(host: &mut dyn ClientHost) {
     let _ = host.mod_screen_open(MOD_ID);
 }
 
+/// The packet one core effect becomes, or `None` for a purely local effect.
+fn packet_for(effect: UiEffect) -> Option<ClientQuestPacket> {
+    match effect {
+        UiEffect::SnapshotRequested => Some(ClientQuestPacket::RequestSnapshot),
+        UiEffect::Detect { quest } => Some(ClientQuestPacket::Detect { quest }),
+        UiEffect::Check { quest, task } => Some(ClientQuestPacket::Check { quest, task }),
+        UiEffect::Claim { quest, choice } => Some(ClientQuestPacket::Claim { quest, choice }),
+        UiEffect::ClaimAll => Some(ClientQuestPacket::ClaimAll),
+        UiEffect::Party(action) => Some(ClientQuestPacket::Party(action)),
+        UiEffect::ChapterChanged(_)
+        | UiEffect::QuestSelected(_)
+        | UiEffect::SearchChanged(_)
+        | UiEffect::ViewportChanged => None,
+    }
+}
+
 /// Forward the effects the core produced to the server, exactly as `docs/UI_INTEGRATION.md`
 /// describes. Local effects (selection, search, viewport) need no packet.
 fn send_effects(host: &mut dyn ClientHost, effects: Vec<UiEffect>) {
     for effect in effects {
-        match effect {
-            UiEffect::SnapshotRequested => {
-                send_client_packet(host, &ClientQuestPacket::RequestSnapshot);
-            }
-            UiEffect::Detect { quest } => {
-                send_client_packet(host, &ClientQuestPacket::Detect { quest });
-            }
-            UiEffect::Check { quest, task } => {
-                send_client_packet(host, &ClientQuestPacket::Check { quest, task });
-            }
-            UiEffect::Claim { quest, choice } => {
-                send_client_packet(host, &ClientQuestPacket::Claim { quest, choice });
-            }
-            UiEffect::ClaimAll => {
-                send_client_packet(host, &ClientQuestPacket::ClaimAll);
-            }
-            UiEffect::Party(action) => {
-                send_client_packet(host, &ClientQuestPacket::Party(action));
-            }
-            UiEffect::ChapterChanged(_)
-            | UiEffect::QuestSelected(_)
-            | UiEffect::SearchChanged(_)
-            | UiEffect::ViewportChanged => {}
+        if let Some(packet) = packet_for(effect) {
+            send_client_packet(host, &packet);
         }
     }
 }
@@ -598,6 +594,296 @@ impl ScreenWidget for GraphWidget {
     }
 }
 
+/// The `UiIntent` one detail-panel click asks for.
+fn intent_for(action: DetailAction) -> UiIntent {
+    match action {
+        DetailAction::Close => UiIntent::ClearSelection,
+        DetailAction::Detect { quest } => UiIntent::RequestDetect { quest: Some(quest) },
+        DetailAction::Claim { quest, choice } => UiIntent::ClaimReward { quest, choice },
+        DetailAction::CheckTask { quest, task } => UiIntent::ToggleCheckbox { quest, task },
+        DetailAction::Choice { quest, choice } => UiIntent::SelectChoice { quest, choice },
+    }
+}
+
+fn frect(rect: &Rect) -> [f32; 4] {
+    [rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32]
+}
+
+fn rect_of(rect: [f32; 4]) -> Rect {
+    Rect::new(
+        rect[0] as i32,
+        rect[1] as i32,
+        rect[2] as i32,
+        rect[3] as i32,
+    )
+}
+
+/// Wrap plain text at `max` characters, keeping words whole when one fits.
+fn wrap_chars(text: &str, max: usize) -> Vec<String> {
+    let max = max.max(8);
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        if current.is_empty() {
+            current.push_str(word);
+        } else if current.chars().count() + 1 + word.chars().count() <= max {
+            current.push(' ');
+            current.push_str(word);
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current.push_str(word);
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+fn button_face(draw: &mut dyn DrawContext, rect: [f32; 4], label: &str, enabled: bool) {
+    let fill = if enabled { 0xFF3A6B3A } else { 0xFF3A3A3A };
+    let border = if enabled { 0xFF6FD87A } else { 0xFF5A5A5A };
+    let [x, y, w, h] = rect;
+    draw.fill(rect, fill);
+    draw.fill([x, y, w, 1.0], border);
+    draw.fill([x, y + h - 1.0, w, 1.0], border);
+    draw.fill([x, y, 1.0, h], border);
+    draw.fill([x + w - 1.0, y, 1.0, h], border);
+    let width = draw.text_width(label);
+    draw.text(
+        label,
+        [x + ((w - width) / 2.0).max(2.0), y + (h - 8.0) / 2.0],
+        if enabled { 0xFFFF_FFFF } else { 0xFF9A_9A9A },
+        false,
+    );
+}
+
+/// Paint one detail panel frame from the core view model and layout.
+fn paint_detail(draw: &mut dyn DrawContext, detail: &QuestDetailView, layout: &DetailLayout) {
+    let panel = [
+        layout.panel.x as f32,
+        layout.panel.y as f32,
+        layout.panel.w as f32,
+        layout.panel.h as f32,
+    ];
+    draw.draw_menu_background_with_piping(panel, false, true);
+
+    let header = [
+        layout.header.x as f32,
+        layout.header.y as f32,
+        layout.header.w as f32,
+        layout.header.h as f32,
+    ];
+    let title = short_title(&detail.title, layout.header.w as f32);
+    draw.text(&title, [header[0], header[1]], 0xFFFF_FFFF, true);
+    let badge = detail.visual.label();
+    let badge_x = header[0] + draw.text_width(&title) + 6.0;
+    draw.text(badge, [badge_x, header[1] + 2.0], 0xFFA0_C0E0, false);
+
+    let close = [
+        layout.close.x as f32,
+        layout.close.y as f32,
+        layout.close.w as f32,
+        layout.close.h as f32,
+    ];
+    draw.fill(close, 0xFF7A2E2E);
+    let close_w = draw.text_width("x");
+    draw.text(
+        "x",
+        [close[0] + (close[2] - close_w) / 2.0, close[1] + 5.0],
+        0xFFFF_FFFF,
+        false,
+    );
+
+    let content = [
+        layout.content.x as f32,
+        layout.content.y as f32,
+        layout.content.w as f32,
+        layout.content.h as f32,
+    ];
+    let chars = ((layout.content.w - 16).max(8) / 6) as usize;
+    let _ = draw.with_scissor(content, &mut |scoped| {
+        for row in &layout.rows {
+            if !row.rect.intersects(&layout.content) {
+                continue;
+            }
+            let x = row.rect.x as f32 + 4.0;
+            let y = row.rect.y as f32 + 3.0;
+            match row.kind {
+                DetailRowKind::Description => {
+                    let lines = wrap_chars(&detail.description, chars);
+                    for (index, line) in lines.iter().enumerate() {
+                        let line_y = y + index as f32 * 10.0;
+                        if line_y + 8.0 < content[1] || line_y > content[1] + content[3] {
+                            continue;
+                        }
+                        scoped.text(line, [x, line_y], 0xFFD0_D0D0, false);
+                    }
+                }
+                DetailRowKind::TasksHeader => {
+                    scoped.text("Tasks", [x, y], 0xFFFF_D24A, true);
+                }
+                DetailRowKind::Task(index) => {
+                    let Some(task) = detail.tasks.get(index) else {
+                        continue;
+                    };
+                    let mark = if task.done { "[x]" } else { "[ ]" };
+                    let label =
+                        format!("{mark} {}  {}/{}", task.label, task.current, task.required);
+                    let color = if task.done { 0xFF8FD18F } else { 0xFFE0_E0E0 };
+                    scoped.text(
+                        &short_title(&label, row.rect.w as f32 - 8.0),
+                        [x, y],
+                        color,
+                        false,
+                    );
+                }
+                DetailRowKind::RewardsHeader => {
+                    scoped.text("Rewards", [x, y], 0xFFFF_D24A, true);
+                }
+                DetailRowKind::Reward(index) => {
+                    let Some(reward) = detail.rewards.get(index) else {
+                        continue;
+                    };
+                    let suffix = if reward.claimed { " (claimed)" } else { "" };
+                    let label = format!("- {}{suffix}", reward.label);
+                    scoped.text(
+                        &short_title(&label, row.rect.w as f32 - 8.0),
+                        [x, y],
+                        if reward.claimed {
+                            0xFF9A9A9A
+                        } else {
+                            0xFFE0_E0E0
+                        },
+                        false,
+                    );
+                }
+                DetailRowKind::Choice { reward, option } => {
+                    let Some(entry) = detail.rewards.get(reward) else {
+                        continue;
+                    };
+                    let Some(label) = entry.options.get(option) else {
+                        continue;
+                    };
+                    let mark = if detail.selected_choice == Some(option) {
+                        "(o)"
+                    } else {
+                        "( )"
+                    };
+                    scoped.text(&format!("{mark} {label}"), [x, y], 0xFFE0_E0E0, false);
+                }
+                DetailRowKind::Detect => {
+                    button_face(scoped, frect(&row.rect), "Detect", detail.can_detect);
+                }
+                DetailRowKind::Claim => {
+                    button_face(scoped, frect(&row.rect), "Claim", detail.can_claim);
+                }
+            }
+        }
+    });
+}
+
+/// The selected quest's detail panel: description, tasks, rewards and actions.
+struct DetailWidget;
+
+impl ScreenWidget for DetailWidget {
+    fn bounds(&self) -> [f32; 4] {
+        with_state(|state| state.detail_rect).unwrap_or([0.0; 4])
+    }
+
+    fn visible(&self) -> bool {
+        with_state(|state| {
+            state.tab == Tab::Quests
+                && state.client.detail().is_some()
+                && state.detail_rect[2] > 80.0
+        })
+        .unwrap_or(false)
+    }
+
+    fn render(
+        &mut self,
+        _host: &dyn ClientHost,
+        draw: &mut dyn DrawContext,
+        _mouse: [f32; 2],
+        _hovered: bool,
+        _focused: bool,
+        _partial_tick: f32,
+    ) {
+        let _ = with_state(|state| {
+            let Some(detail) = state.client.detail() else {
+                return;
+            };
+            let panel = rect_of(state.detail_rect);
+            let layout = detail_layout(&detail, panel, state.detail_scroll);
+            state.detail_scroll = layout.scroll;
+            paint_detail(draw, &detail, &layout);
+        });
+    }
+
+    fn mouse_clicked(
+        &mut self,
+        host: &mut dyn ClientHost,
+        mouse: [f32; 2],
+        button: i32,
+        _modifiers: u32,
+        _double_click: bool,
+    ) -> bool {
+        if button != 0 {
+            return false;
+        }
+        let point = (mouse[0] as i32, mouse[1] as i32);
+        let effects = with_state(|state| {
+            if state.tab != Tab::Quests {
+                return None;
+            }
+            let panel = rect_of(state.detail_rect);
+            if !panel.contains(point) {
+                return None;
+            }
+            let detail = state.client.detail()?;
+            let layout = detail_layout(&detail, panel, state.detail_scroll);
+            let action = detail_action_at(&layout, point)?;
+            let effects = state.client.apply(intent_for(action));
+            state.relayout();
+            Some(effects)
+        })
+        .flatten();
+        if let Some(effects) = effects {
+            send_effects(host, effects);
+            true
+        } else {
+            with_state(|state| rect_of(state.detail_rect).contains(point)).unwrap_or(false)
+        }
+    }
+
+    fn mouse_scrolled(
+        &mut self,
+        _host: &mut dyn ClientHost,
+        mouse: [f32; 2],
+        scroll: [f64; 2],
+        _modifiers: u32,
+    ) -> bool {
+        let point = (mouse[0] as i32, mouse[1] as i32);
+        with_state(|state| {
+            if state.tab != Tab::Quests || !rect_of(state.detail_rect).contains(point) {
+                return false;
+            }
+            let Some(detail) = state.client.detail() else {
+                return false;
+            };
+            let panel = rect_of(state.detail_rect);
+            let layout = detail_layout(&detail, panel, state.detail_scroll);
+            let delta = (scroll[1] * 20.0) as i32;
+            state.detail_scroll = (state.detail_scroll - delta).clamp(0, layout.max_scroll);
+            true
+        })
+        .unwrap_or(false)
+    }
+}
+
 /// Mount the sidebar's chapter buttons; the caller owns the widget list lifetime.
 fn mount_chapters(
     widgets: &mut dyn ScreenWidgets,
@@ -733,10 +1019,12 @@ pub fn on_screen_init(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>
 
     let chapter_ids = mount_chapters(event.widgets, &layout, &labels);
     let graph_id = event.widgets.add_widget(Box::new(GraphWidget));
+    let detail_id = event.widgets.add_widget(Box::new(DetailWidget));
     with_state(|state| {
         state.chapter_ids = chapter_ids;
         state.filter_id = Some(filter_id);
         state.graph_id = Some(graph_id);
+        state.detail_id = Some(detail_id);
         state.shown_revision = state.client.revision;
     });
 }
@@ -937,4 +1225,211 @@ pub fn on_tick(host: &mut dyn ClientHost) {
         state.chapter_ids = chapter_ids;
         state.shown_revision = revision;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{Progress, QuestStatus};
+    use crate::id::ChapterId;
+    use crate::model::{Chapter, ItemRequirement, ItemStackSpec, Quest, QuestBook, Reward, Task};
+    use crate::net::QuestSnapshotBook;
+    use std::num::NonZeroU32;
+
+    fn qid(value: &str) -> QuestId {
+        QuestId::new(value).expect("test quest id")
+    }
+
+    fn crate_book() -> QuestBook {
+        let stack = |item: &str| {
+            ItemStackSpec::new(
+                crate::id::ResourceId::new(item).expect("test item"),
+                NonZeroU32::new(1).expect("nonzero"),
+            )
+        };
+        let a = Quest::new(qid("a"), "Alpha")
+            .at(0, 0)
+            .task(Task::Checkbox {
+                label: "Confirm".into(),
+            })
+            .reward(Reward::Item {
+                items: vec![stack("minecraft:stone")],
+            });
+        let b = Quest::new(qid("b"), "Beta")
+            .at(120, 0)
+            .task(Task::Retrieval {
+                items: vec![ItemRequirement::new(
+                    crate::id::ResourceId::new("minecraft:iron_ingot").expect("test item"),
+                    NonZeroU32::new(4).expect("nonzero"),
+                )],
+                consume: false,
+                ignore_nbt: true,
+                partial_match: false,
+                detect: true,
+            })
+            .requires(qid("a"))
+            .reward(Reward::Choice {
+                options: vec![stack("minecraft:apple"), stack("minecraft:bread")],
+            });
+        QuestBook::new([
+            Chapter::new(ChapterId::new("one").expect("test chapter"), "One")
+                .quest(a)
+                .quest(b),
+        ])
+        .expect("valid book")
+    }
+
+    fn snapshot(book: &QuestBook, progress: &Progress) -> ServerQuestPacket {
+        ServerQuestPacket::Snapshot {
+            snapshot: QuestSnapshotBook::build("test", book, progress),
+            statuses: progress
+                .quests
+                .iter()
+                .map(|(id, entry)| (id.clone(), entry.status))
+                .collect(),
+            book: Some(book.clone()),
+            progress: Some(progress.clone()),
+        }
+    }
+
+    fn synced_client() -> ClientQuestState {
+        let book = crate_book();
+        let mut progress = Progress::new();
+        progress.ensure(&book);
+        progress.get_mut(&qid("b")).expect("b").status = QuestStatus::Complete;
+        let mut client = ClientQuestState::default();
+        client.set_viewport(Rect::new(10, 20, 400, 300));
+        client.receive(snapshot(&book, &progress));
+        client
+    }
+
+    #[test]
+    fn detail_actions_map_to_the_screen_intents() {
+        let quest = qid("a");
+        assert_eq!(intent_for(DetailAction::Close), UiIntent::ClearSelection);
+        assert_eq!(
+            intent_for(DetailAction::CheckTask {
+                quest: quest.clone(),
+                task: 2
+            }),
+            UiIntent::ToggleCheckbox {
+                quest: quest.clone(),
+                task: 2
+            }
+        );
+        assert_eq!(
+            intent_for(DetailAction::Detect {
+                quest: quest.clone()
+            }),
+            UiIntent::RequestDetect {
+                quest: Some(quest.clone())
+            }
+        );
+        assert_eq!(
+            intent_for(DetailAction::Choice {
+                quest: quest.clone(),
+                choice: 1
+            }),
+            UiIntent::SelectChoice {
+                quest: quest.clone(),
+                choice: 1
+            }
+        );
+        assert_eq!(
+            intent_for(DetailAction::Claim {
+                quest: quest.clone(),
+                choice: Some(1)
+            }),
+            UiIntent::ClaimReward {
+                quest,
+                choice: Some(1)
+            }
+        );
+    }
+
+    #[test]
+    fn a_checkbox_click_sends_a_check_packet() {
+        let mut client = synced_client();
+        let quest = qid("a");
+        let effects = client.apply(intent_for(DetailAction::CheckTask {
+            quest: quest.clone(),
+            task: 0,
+        }));
+        assert_eq!(
+            effects,
+            vec![UiEffect::Check {
+                quest: quest.clone(),
+                task: 0
+            }]
+        );
+        assert_eq!(
+            packet_for(effects[0].clone()),
+            Some(ClientQuestPacket::Check { quest, task: 0 })
+        );
+    }
+
+    #[test]
+    fn a_detect_click_sends_a_detect_packet() {
+        let mut client = synced_client();
+        let quest = qid("b");
+        let effects = client.apply(intent_for(DetailAction::Detect {
+            quest: quest.clone(),
+        }));
+        assert_eq!(
+            packet_for(effects[0].clone()),
+            Some(ClientQuestPacket::Detect { quest: Some(quest) })
+        );
+    }
+
+    #[test]
+    fn a_choice_then_claim_sends_the_selected_option() {
+        let mut client = synced_client();
+        let quest = qid("b");
+        client.apply(UiIntent::SelectQuest(quest.clone()));
+        client.apply(intent_for(DetailAction::Choice {
+            quest: quest.clone(),
+            choice: 1,
+        }));
+        let detail = client.detail().expect("detail");
+        assert_eq!(detail.selected_choice, Some(1));
+        assert!(detail.can_claim);
+        let effects = client.apply(intent_for(DetailAction::Claim {
+            quest: quest.clone(),
+            choice: detail.selected_choice.map(|choice| choice as u32),
+        }));
+        assert_eq!(
+            packet_for(effects[0].clone()),
+            Some(ClientQuestPacket::Claim {
+                quest,
+                choice: Some(1)
+            })
+        );
+    }
+
+    #[test]
+    fn a_live_snapshot_keeps_the_selection_and_the_camera() {
+        let book = crate_book();
+        let mut progress = Progress::new();
+        progress.ensure(&book);
+        let mut client = synced_client();
+        client.apply(UiIntent::SelectChapter(
+            ChapterId::new("one").expect("chapter"),
+        ));
+        client.apply(UiIntent::SelectQuest(qid("a")));
+        client.apply(UiIntent::Pan { dx: -40, dy: 25 });
+        client.apply(UiIntent::Zoom { delta: 20 });
+        let pan = client.viewport().pan;
+        let zoom = client.viewport().zoom;
+        assert!(client.detail().is_some());
+
+        progress.get_mut(&qid("b")).expect("b").status = QuestStatus::Complete;
+        progress.get_mut(&qid("a")).expect("a").status = QuestStatus::Claimed;
+        client.receive(snapshot(&book, &progress));
+
+        assert_eq!(client.ui.selected, Some(qid("a")));
+        assert_eq!(client.viewport().pan, pan);
+        assert_eq!(client.viewport().zoom, zoom);
+        let detail = client.detail().expect("detail survives the snapshot");
+        assert_eq!(detail.quest, qid("a"));
+    }
 }

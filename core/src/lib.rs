@@ -53,9 +53,11 @@ pub use storage::{
     write_atomic,
 };
 pub use ui::{
-    CanvasEdgeView, CanvasNodeView, CanvasViewport, ChapterCanvasView, ChapterListView, EdgeState,
-    EdgeStyle, PartyView, QuestBookView, QuestDetailView, QuestVisualState, Rect, RewardDetailView,
+    CanvasEdgeView, CanvasNodeView, CanvasViewport, ChapterCanvasView, ChapterListView,
+    DetailAction, DetailHit, DetailLayout, DetailRow, DetailRowKind, EdgeState, EdgeStyle,
+    PartyView, QuestBookView, QuestDetailView, QuestVisualState, Rect, RewardDetailView,
     SearchFilter, TaskDetailView, UiEffect, UiError, UiIntent, UiState, book_view, canvas_view,
+    detail_action_at, detail_layout,
 };
 
 /// The book's resource location in the world's server data.
