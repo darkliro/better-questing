@@ -10,16 +10,25 @@ real package.
 Without `--build` the script still validates everything that needs no game SDK: safe
 paths, one entry per path, a legal id/version/licence, and the files a native package
 requires.
+
+`--pack` writes the `.smod` itself without fetching an SDK: a native package is a
+source bundle the install side compiles, so the archive is the validated staging tree
+minus the registry page. It carries no `uses.json`, which means the package is made
+for exactly the build it pins (`Verdict::MadeFor`); `cargo sunrise-mod build` would
+add the table, but it cannot run against a Sunrise revision without a signed SDK
+release. Use `--pack` only for a build pinned to a revision you build locally.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import re
 import shutil
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -130,6 +139,35 @@ def assemble(manifest: dict, staging: Path) -> None:
         )
 
 
+SDK_DEPENDENCY = 'path = ".sunrise/sdk/api/crates/sunrise-mod-api"'
+
+
+def generate_lock(staging: Path, sdk: Path) -> None:
+    """Write the package's `Cargo.lock` against a local Sunrise checkout.
+
+    The manifest names the SDK where the install side puts it (`.sunrise/sdk/...`), which
+    does not exist here. The lock records names and versions only, never paths, so it is
+    generated once against `sdk`'s crates and the manifest is restored byte for byte.
+    """
+    manifest = staging / "Cargo.toml"
+    original = manifest.read_text()
+    if SDK_DEPENDENCY not in original:
+        fail(f"Cargo.toml no longer names {SDK_DEPENDENCY}")
+    replaced = original.replace(
+        SDK_DEPENDENCY, f'path = "{sdk}/crates/sunrise-mod-api"'
+    )
+    manifest.write_text(replaced)
+    try:
+        subprocess.run(
+            ["cargo", "generate-lockfile"],
+            cwd=staging,
+            check=True,
+            env=os.environ.copy(),
+        )
+    finally:
+        manifest.write_text(original)
+
+
 def validate_tree(staging: Path) -> list[Path]:
     files = sorted(path for path in staging.rglob("*") if path.is_file())
     seen: set[str] = set()
@@ -143,6 +181,7 @@ def validate_tree(staging: Path) -> list[Path]:
     required = {
         "sunrise-mod.toml",
         "Cargo.toml",
+        "Cargo.lock",
         "src/lib.rs",
         "src/native.rs",
         "src/screen.rs",
@@ -155,6 +194,25 @@ def validate_tree(staging: Path) -> list[Path]:
         if relative not in seen:
             fail(f"package misses {relative}")
     return files
+
+
+def pack(staging: Path, files: list[Path]) -> Path:
+    """Write the native source bundle: the validated tree, minus the registry page.
+
+    A native `.smod` is what `cargo sunrise-mod build` writes: the package's own files and
+    its sources, never `page.toml`/`page/` (those travel in `<id>.page.tar`) and never the
+    `.sunrise/` SDK. Entries are stored in sorted order with deflate, so the same tree
+    always produces the same archive on a given zip version.
+    """
+    archive = DIST / "better_questing.smod"
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zip_file:
+        for path in files:
+            relative = path.relative_to(staging).as_posix()
+            if relative == "page.toml" or relative.startswith("page/"):
+                continue
+            zip_file.write(path, relative)
+    return archive
 
 
 def build(staging: Path) -> Path | None:
@@ -174,15 +232,32 @@ def main() -> None:
         action="store_true",
         help="run `cargo sunrise-mod build` in the assembled native project",
     )
+    parser.add_argument(
+        "--pack",
+        action="store_true",
+        help="write the .smod locally, without fetching an SDK (pinned-build only)",
+    )
+    parser.add_argument(
+        "--sdk-dir",
+        type=Path,
+        help="a local Sunrise checkout (its crates/) to write the package's Cargo.lock",
+    )
     args = parser.parse_args()
 
     manifest = read_manifest()
     version = manifest["version"]
     staging = DIST / f"better_questing-{version}"
     assemble(manifest, staging)
+    if args.sdk_dir is not None:
+        generate_lock(staging, args.sdk_dir.resolve())
     files = validate_tree(staging)
     digest = hashlib.sha256((staging / "src" / "native.rs").read_bytes()).hexdigest()
     print(f"{staging} ({len(files)} files, native.rs sha256 {digest})")
+    if args.pack:
+        package = pack(staging, files)
+        with zipfile.ZipFile(package) as zip_file:
+            entries = len(zip_file.infolist())
+        print(f"{package} ({package.stat().st_size} bytes, {entries} entries)")
     if args.build:
         package = build(staging)
         if package is not None:
