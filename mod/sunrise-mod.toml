@@ -1,6 +1,6 @@
 id = "better_questing"
 name = "BetterQuesting"
-version = "0.3.0-dev.1"
+version = "0.3.0-dev.2"
 description = "A clean-room BetterQuesting for Sunrise: validated quest books, GTNH import, parties and transactional rewards."
 authors = ["darkliro"]
 license = "MIT"
