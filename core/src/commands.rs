@@ -57,6 +57,13 @@ pub enum UserCommand {
         /// The task index, or the first checkbox when absent.
         task: Option<u32>,
     },
+    /// Hand in a consuming retrieval or experience task.
+    Submit {
+        /// The quest.
+        quest: QuestId,
+        /// The task index.
+        task: u32,
+    },
     /// Grant the player the item that opens the book.
     Book,
     /// A party action.
@@ -99,6 +106,11 @@ pub enum AdminCommand {
     PartyList,
     /// Write and load the bundled sample book, for a one-command test world.
     Demo,
+    /// Turn the in-game node editor on or off; omitted toggles it.
+    Edit {
+        /// `Some(true)` / `Some(false)` to set, `None` to toggle.
+        enabled: Option<bool>,
+    },
     /// Print quick book statistics.
     DebugBook,
 }
@@ -229,6 +241,19 @@ fn parse_user<'a>(words: &mut impl Iterator<Item = &'a str>) -> Result<Command, 
                 .transpose()?;
             Ok(Command::User(UserCommand::Check { quest, task }))
         }
+        Some("submit") => {
+            let quest = quest_value(words, "quest")?;
+            let value = words
+                .next()
+                .ok_or(CommandError::MissingArgument { name: "task" })?;
+            let task = value
+                .parse::<u32>()
+                .map_err(|_| CommandError::InvalidArgument {
+                    name: "task",
+                    value: value.to_owned(),
+                })?;
+            Ok(Command::User(UserCommand::Submit { quest, task }))
+        }
         Some(other) => Err(CommandError::UnknownSubcommand {
             name: other.to_owned(),
         }),
@@ -324,6 +349,20 @@ fn parse_admin<'a>(words: &mut impl Iterator<Item = &'a str>) -> Result<Command,
         }
         Some("party_list") => Ok(Command::Admin(AdminCommand::PartyList)),
         Some("demo" | "init_demo") => Ok(Command::Admin(AdminCommand::Demo)),
+        Some("edit") => {
+            let enabled = match words.next() {
+                None => None,
+                Some("on" | "true" | "1") => Some(true),
+                Some("off" | "false" | "0") => Some(false),
+                Some(other) => {
+                    return Err(CommandError::InvalidArgument {
+                        name: "edit",
+                        value: other.to_owned(),
+                    });
+                }
+            };
+            Ok(Command::Admin(AdminCommand::Edit { enabled }))
+        }
         Some("debug_book") => Ok(Command::Admin(AdminCommand::DebugBook)),
         Some(other) => Err(CommandError::UnknownSubcommand {
             name: other.to_owned(),
@@ -525,5 +564,37 @@ mod tests {
         ));
         assert!(safe_relative("sub/dir/DefaultQuests.json").is_ok());
         assert!(safe_relative("a//b").is_err());
+    }
+
+    #[test]
+    fn submit_and_edit_parse_with_explicit_arguments() {
+        assert_eq!(
+            parse("/bq_user submit a 2").unwrap(),
+            Command::User(UserCommand::Submit {
+                quest: QuestId::new("a").unwrap(),
+                task: 2
+            })
+        );
+        assert_eq!(
+            parse("/bq_admin edit").unwrap(),
+            Command::Admin(AdminCommand::Edit { enabled: None })
+        );
+        assert_eq!(
+            parse("/bq_admin edit on").unwrap(),
+            Command::Admin(AdminCommand::Edit {
+                enabled: Some(true)
+            })
+        );
+        assert_eq!(
+            parse("/bq_admin edit off").unwrap(),
+            Command::Admin(AdminCommand::Edit {
+                enabled: Some(false)
+            })
+        );
+        assert!(matches!(
+            parse("/bq_admin edit maybe"),
+            Err(CommandError::InvalidArgument { name: "edit", .. })
+        ));
+        assert!(parse("/bq_admin edit on").unwrap().requires_op());
     }
 }

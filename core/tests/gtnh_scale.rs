@@ -18,8 +18,8 @@ use better_questing_core::{
     QuestStatus, Rect, ResourceId, Reward, Task, UiIntent, detail_layout,
 };
 
-const CHAPTERS: usize = 30;
-const QUESTS_PER_CHAPTER: usize = 95;
+const CHAPTERS: usize = 40;
+const QUESTS_PER_CHAPTER: usize = 88;
 const FRAMES: usize = 100;
 
 fn nz(value: u32) -> NonZeroU32 {
@@ -142,7 +142,7 @@ fn a_gtnh_sized_book_projects_culls_and_hit_tests_in_bounded_time() {
 
     let book = gtnh_book();
     let total = CHAPTERS * QUESTS_PER_CHAPTER;
-    assert!(total >= 2_500, "the fixture is GTNH-sized: {total} quests");
+    assert_eq!(total, 3_520, "the fixture is GTNH-sized: {total} quests");
     assert_eq!(book.order().len(), total);
 
     let mut progress = Progress::new();
@@ -265,6 +265,29 @@ fn a_gtnh_sized_book_projects_culls_and_hit_tests_in_bounded_time() {
     }
     client.apply(UiIntent::ClearSelection);
     assert!(client.detail().is_none());
+
+    // One UI query — project a chapter, then apply the filter — must stay interactive even
+    // in a debug build. 5 ms per query is the budget a 3 500-quest book is designed for.
+    client.select_chapter(0);
+    let query_started = Instant::now();
+    let queries = 40usize;
+    for _ in 0..queries {
+        let canvas = client.canvas().expect("a canvas");
+        let _ = client.ui.filter.apply(&canvas);
+    }
+    let per_query = query_started.elapsed() / queries as u32;
+    eprintln!("gtnh_scale: {per_query:?} per chapter projection + filter query");
+    assert!(
+        per_query < std::time::Duration::from_millis(5),
+        "one UI query took {per_query:?}"
+    );
+
+    // The sidebar search counts cover every chapter, not just the open one.
+    client.set_search("Quest 2000");
+    let counts = client.chapter_match_counts();
+    assert_eq!(counts.len(), CHAPTERS);
+    assert_eq!(counts.iter().sum::<usize>(), 1);
+    client.set_search("");
 
     // A broad guard: a debug build does this in a couple of seconds, so 60 s only catches a
     // quadratic regression rather than a slow machine.

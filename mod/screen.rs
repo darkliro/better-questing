@@ -202,6 +202,9 @@ fn party_layout(layout: &Layout) -> PartyLayout {
 /// The row height of the chapter sidebar and the party lists, in GUI pixels.
 const LIST_ROW: f32 = 20.0;
 
+/// A node being dragged in edit mode: its id, original graph position, press point.
+type DragNode = (QuestId, (i32, i32), (i32, i32));
+
 /// The widgets the screen mounts and unmounts as one batch.
 #[derive(Default)]
 struct Mounted {
@@ -255,6 +258,12 @@ struct ScreenState {
     hover: Option<QuestId>,
     tooltip_at: (i32, i32),
     gesture: DragGesture,
+    /// While edit mode is on, the quest under a press, its original position and the press.
+    drag_node: Option<DragNode>,
+    /// The live position of the node being dragged in edit mode.
+    edit_preview: Option<(QuestId, (i32, i32))>,
+    /// The search text the mounted sidebar labels were built from.
+    shown_search: String,
     party_name: String,
     party_player: String,
     member_sel: Option<usize>,
@@ -283,6 +292,9 @@ impl ScreenState {
             hover: None,
             tooltip_at: (0, 0),
             gesture: DragGesture::default(),
+            drag_node: None,
+            edit_preview: None,
+            shown_search: String::new(),
             party_name: String::new(),
             party_player: String::new(),
             member_sel: None,
@@ -314,7 +326,11 @@ impl ScreenState {
         // Frame the chapter the first time it is shown, and on every chapter switch. A manual
         // pan or zoom on the same chapter survives later snapshots.
         if self.client.synced() && self.fitted_chapter != self.client.ui.active_chapter {
-            self.client.apply(UiIntent::FitChapter);
+            // A cross-chapter jump already centred its target node; keep that camera instead
+            // of fitting the whole chapter over it.
+            if !self.client.take_pending_focus() {
+                self.client.apply(UiIntent::FitChapter);
+            }
             self.fitted_chapter = self.client.ui.active_chapter.clone();
         }
         let selected = self.client.detail().map(|detail| detail.quest);
@@ -438,6 +454,7 @@ fn packet_for(effect: UiEffect) -> Option<ClientQuestPacket> {
         UiEffect::SnapshotRequested => Some(ClientQuestPacket::RequestSnapshot),
         UiEffect::Detect { quest } => Some(ClientQuestPacket::Detect { quest }),
         UiEffect::Check { quest, task } => Some(ClientQuestPacket::Check { quest, task }),
+        UiEffect::Submit { quest, task } => Some(ClientQuestPacket::Submit { quest, task }),
         UiEffect::Claim { quest, choice } => Some(ClientQuestPacket::Claim { quest, choice }),
         UiEffect::ClaimAll => Some(ClientQuestPacket::ClaimAll),
         UiEffect::Party(action) => Some(ClientQuestPacket::Party(action)),
@@ -573,6 +590,7 @@ fn graph_frame() -> Option<GraphFrame> {
         let viewport: &CanvasViewport = state.client.viewport();
         let selected = state.client.ui.selected.clone();
         let filter = state.client.ui.filter.clone();
+        let preview = state.edit_preview.clone();
         let filtering = !filter.text.is_empty() || !filter.statuses.is_empty();
         let mut positions = Vec::new();
         let mut nodes = Vec::new();
@@ -581,7 +599,13 @@ fn graph_frame() -> Option<GraphFrame> {
             .into_iter()
             .filter(|node| filter.matches(node))
         {
-            let Some(rect) = viewport.world_rect_to_screen(&node.rect) else {
+            let source = match &preview {
+                Some((id, (x, y))) if id == &node.id => {
+                    crate::ui::Rect::new(*x, *y, node.rect.w, node.rect.h)
+                }
+                _ => node.rect,
+            };
+            let Some(rect) = viewport.world_rect_to_screen(&source) else {
                 continue;
             };
             let (fill, border) = node_colors(node.status);
@@ -712,8 +736,31 @@ fn paint_graph(
                 );
             }
             if node.main {
-                scoped.fill([x + w - 6.0, y + 2.0, 4.0, 4.0], 0xFFFFD24A);
+                // `isMain` quests get a doubled gold frame, matching BetterQuesting's
+                // emphasised major-quest nodes without changing their silhouette.
+                scoped.fill([x + 1.0, y + 1.0, (w - 2.0).max(1.0), 1.0], 0xFFFF_D24A);
+                scoped.fill(
+                    [x + 1.0, y + h - 2.0, (w - 2.0).max(1.0), 1.0],
+                    0xFFFF_D24A,
+                );
+                scoped.fill([x + 1.0, y + 1.0, 1.0, (h - 2.0).max(1.0)], 0xFFFF_D24A);
+                scoped.fill(
+                    [x + w - 2.0, y + 1.0, 1.0, (h - 2.0).max(1.0)],
+                    0xFFFF_D24A,
+                );
             }
+        }
+        if with_state(|state| state.client.edit_mode).unwrap_or(false) {
+            scoped.fill(
+                [view.x as f32, view.y as f32, view.w as f32, 16.0],
+                0xE020_3040,
+            );
+            scoped.text(
+                "EDIT MODE — drag a node to move it",
+                [view.x as f32 + 6.0, view.y as f32 + 4.0],
+                0xFFFF_D24A,
+                true,
+            );
         }
     });
 }
@@ -794,6 +841,19 @@ impl ScreenWidget for GraphWidget {
             );
             if view.contains(point) {
                 state.gesture.begin(point);
+                if state.client.edit_mode {
+                    let hit = state
+                        .client
+                        .canvas()
+                        .and_then(|canvas| state.client.viewport().quest_at(&canvas, point));
+                    if let Some(id) = hit
+                        && let Some(canvas) = state.client.canvas()
+                        && let Some(node) = canvas.node(&id)
+                    {
+                        state.drag_node = Some((id, (node.rect.x, node.rect.y), point));
+                        state.edit_preview = None;
+                    }
+                }
                 true
             } else {
                 false
@@ -811,6 +871,35 @@ impl ScreenWidget for GraphWidget {
         _delta: [f32; 2],
         _modifiers: u32,
     ) -> bool {
+        let moving = with_state(|state| {
+            if !state.client.edit_mode {
+                return false;
+            }
+            let Some((id, original, start)) = state.drag_node.clone() else {
+                return false;
+            };
+            let point = (mouse[0] as i32, mouse[1] as i32);
+            if state.gesture.drag(point).is_none() {
+                return false;
+            }
+            let zoom = i64::from(state.client.viewport().zoom).max(1);
+            let world_dx =
+                i32::try_from(i64::from(point.0 - start.0) * 100 / zoom).unwrap_or(0);
+            let world_dy =
+                i32::try_from(i64::from(point.1 - start.1) * 100 / zoom).unwrap_or(0);
+            state.edit_preview = Some((
+                id,
+                (
+                    original.0.saturating_add(world_dx),
+                    original.1.saturating_add(world_dy),
+                ),
+            ));
+            true
+        })
+        .unwrap_or(false);
+        if moving {
+            return true;
+        }
         let pan = with_state(|state| {
             let point = (mouse[0] as i32, mouse[1] as i32);
             let zoom = i64::from(state.client.viewport().zoom).max(1);
@@ -834,17 +923,27 @@ impl ScreenWidget for GraphWidget {
 
     fn mouse_released(
         &mut self,
-        _host: &mut dyn ClientHost,
+        host: &mut dyn ClientHost,
         mouse: [f32; 2],
         _button: i32,
         _modifiers: u32,
     ) -> bool {
-        let outcome = with_state(|state| {
-            let point = (mouse[0] as i32, mouse[1] as i32);
-            state.gesture.end(point)
-        });
+        let point = (mouse[0] as i32, mouse[1] as i32);
+        let (outcome, preview) = match with_state(|state| {
+            let outcome = state.gesture.end(point);
+            let preview = state.edit_preview.take();
+            state.drag_node = None;
+            (outcome, preview)
+        }) {
+            Some(pair) => pair,
+            None => return false,
+        };
+        if let Some((quest, (x, y))) = preview {
+            send_client_packet(host, &ClientQuestPacket::MoveQuest { quest, x, y });
+            return true;
+        }
         match outcome {
-            Some(DragOutcome::Click { at }) => {
+            DragOutcome::Click { at } => {
                 with_state(|state| {
                     let selected = state
                         .client
@@ -860,8 +959,7 @@ impl ScreenWidget for GraphWidget {
                 });
                 true
             }
-            Some(DragOutcome::Dragged) => true,
-            None => false,
+            DragOutcome::Dragged => true,
         }
     }
 
@@ -901,6 +999,9 @@ fn intent_for(action: DetailAction) -> UiIntent {
         DetailAction::Detect { quest } => UiIntent::RequestDetect { quest: Some(quest) },
         DetailAction::Claim { quest, choice } => UiIntent::ClaimReward { quest, choice },
         DetailAction::CheckTask { quest, task } => UiIntent::ToggleCheckbox { quest, task },
+        DetailAction::SubmitTask { quest, task } => UiIntent::SubmitTask { quest, task },
+        DetailAction::Back => UiIntent::HistoryBack,
+        DetailAction::Forward => UiIntent::HistoryForward,
         DetailAction::Choice { quest, choice } => UiIntent::SelectChoice { quest, choice },
         DetailAction::OpenQuest { quest } => UiIntent::SelectQuest(quest),
     }
@@ -971,6 +1072,23 @@ fn paint_detail(
         0xFFFF_FFFF,
         false,
     );
+    for (rect, glyph, enabled) in [
+        (layout.back, "<", detail.can_go_back),
+        (layout.forward, ">", detail.can_go_forward),
+    ] {
+        let [x, y, w, h] = frect(&rect);
+        draw.fill(
+            [x, y, w, h],
+            if enabled { 0xFF3A4A6A } else { 0xFF2E2E36 },
+        );
+        let glyph_w = draw.text_width(glyph);
+        draw.text(
+            glyph,
+            [x + (w - glyph_w) / 2.0, y + 5.0],
+            if enabled { 0xFFFF_FFFF } else { 0xFF6A6A70 },
+            false,
+        );
+    }
 
     let content = frect(&layout.content);
     let rows = layout.rows.clone();
@@ -1761,6 +1879,7 @@ pub fn on_screen_init(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>
     with_state(|state| {
         state.mounted = mounted;
         state.shown_revision = state.client.revision;
+        state.shown_search = state.client.ui.filter.text.clone();
         state.mounted_epoch = state.epoch;
     });
 }
@@ -1961,7 +2080,9 @@ pub fn on_tick(host: &mut dyn ClientHost) {
 
     let stale = with_state(|state| {
         state.relayout();
-        state.mounted_epoch != state.epoch || state.shown_revision != state.client.revision
+        state.mounted_epoch != state.epoch
+            || state.shown_revision != state.client.revision
+            || state.shown_search != state.client.ui.filter.text
     })
     .unwrap_or(false);
     if stale {
@@ -2122,7 +2243,31 @@ mod tests {
             intent_for(DetailAction::OpenQuest {
                 quest: quest.clone()
             }),
-            UiIntent::SelectQuest(quest)
+            UiIntent::SelectQuest(quest.clone())
+        );
+        assert_eq!(
+            intent_for(DetailAction::SubmitTask {
+                quest: quest.clone(),
+                task: 1
+            }),
+            UiIntent::SubmitTask {
+                quest: quest.clone(),
+                task: 1
+            }
+        );
+        assert_eq!(intent_for(DetailAction::Back), UiIntent::HistoryBack);
+        assert_eq!(intent_for(DetailAction::Forward), UiIntent::HistoryForward);
+    }
+
+    #[test]
+    fn a_submit_effect_becomes_a_submit_packet() {
+        let quest = qid("a");
+        assert_eq!(
+            packet_for(UiEffect::Submit {
+                quest: quest.clone(),
+                task: 2
+            }),
+            Some(ClientQuestPacket::Submit { quest, task: 2 })
         );
     }
 

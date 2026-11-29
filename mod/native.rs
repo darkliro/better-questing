@@ -27,16 +27,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use mod_api::{
-    AttachmentCodec, AttachmentDescriptor, AttachmentError, AttachmentKey, ClientHost,
-    ClientLevelLoadEvent, ClientTickPostEvent, CodecContext, Command, CommandArgumentValue,
-    CommandInvocation, Compound, Flow, HandlerThread, Holder, Hooks, HostSide, IPayloadContext,
-    IPayloadHandler, Identifier, InteractionResult, ItemCraftedEvent, ItemPickedUpPostEvent,
-    ItemStack, KeyRegistration, LivingDeathEvent, PackType, PayloadBytes, PayloadDeclaration,
-    PayloadDelivery, PayloadDirection, PayloadHandleError, PayloadId, PayloadProtocol,
-    PickupXpEvent, PlayerAdvancementDoneEvent, PlayerChangedDimensionEvent,
+    AttachmentCodec, AttachmentDescriptor, AttachmentError, AttachmentKey, BucketEmptyEvent,
+    ClientHost, ClientLevelLoadEvent, ClientTickPostEvent, CodecContext, Command,
+    CommandArgumentValue, CommandInvocation, Compound, Flow, HandlerThread, Holder, Hooks,
+    HostSide, IPayloadContext, IPayloadHandler, Identifier, InteractionResult, ItemCraftedEvent,
+    ItemPickedUpPostEvent, ItemStack, KeyRegistration, LivingDeathEvent, PackType, PayloadBytes,
+    PayloadDeclaration, PayloadDelivery, PayloadDirection, PayloadHandleError, PayloadId,
+    PayloadProtocol, PickupXpEvent, PlayerAdvancementDoneEvent, PlayerChangedDimensionEvent,
     PlayerDestroyedBlockEvent, PlayerInventoryChangedEvent, PlayerLoggedInEvent, PlayerRef,
+    PlayerXpLevelChangeEvent,
     RegisterCommandsEvent, RightClickItemEvent, ScreenInitPostEvent, ScreenRenderBackgroundEvent,
-    ScreenRenderPostEvent, ServerHost, ServerTickEvent, Tag, Text,
+    ScreenRenderPostEvent, ServerHost, ServerTickEvent, SoundSource, Tag, Text,
+    UseItemOnBlockEvent, UsePhase,
 };
 
 use crate::commands::{self, AdminCommand, Command as CoreCommand, UserCommand};
@@ -89,6 +91,13 @@ static PARTIES: OnceLock<Mutex<PartyManager>> = OnceLock::new();
 
 /// A monotonic server-tick counter for throttling.
 static TICKS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether an operator turned on node editing for this session.
+static EDIT_MODE: AtomicU64 = AtomicU64::new(0);
+
+fn edit_enabled() -> bool {
+    EDIT_MODE.load(Ordering::Relaxed) != 0
+}
 
 /// Meetings already counted, so a nearby mob is not counted every scan.
 type MeetingKey = (String, String, usize, u32);
@@ -329,6 +338,14 @@ fn handle_client_packet(host: &mut dyn ServerHost, player: PlayerRef, packet: Cl
                 },
             );
         }
+        ClientQuestPacket::Submit { quest, task } => {
+            user_action(host, player, UserCommand::Submit { quest, task });
+        }
+        ClientQuestPacket::MoveQuest { quest, x, y } => {
+            if let Err(message) = move_quest(host, player, &quest, x, y) {
+                send_error(host, player, "move-refused", &message);
+            }
+        }
         ClientQuestPacket::Claim { quest, choice } => {
             user_action(
                 host,
@@ -359,8 +376,52 @@ fn user_action(host: &mut dyn ServerHost, player: PlayerRef, command: UserComman
     }
 }
 
-fn flush_dirty(host: &mut dyn ServerHost) {
-    if dirty().lock().map_or(true, |set| set.is_empty()) {
+/// Persist a node move from the in-game editor and reload the book in place.
+fn move_quest(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    quest: &QuestId,
+    x: i32,
+    y: i32,
+) -> Result<(), String> {
+    if player.permission_level(host).unwrap_or(0) < 2 {
+        return Err("editing quest nodes is operator only".to_owned());
+    }
+    if !edit_enabled() {
+        return Err("edit mode is off; an operator can run /bq_admin edit on".to_owned());
+    }
+    let Some(book) = book() else {
+        return Err("the quest book is not loaded".to_owned());
+    };
+    let x = x.clamp(-1_000_000, 1_000_000);
+    let y = y.clamp(-1_000_000, 1_000_000);
+    let updated = book
+        .place_quest(quest, x, y)
+        .map_err(|error| error.to_string())?;
+    let json =
+        import::export_default_quests(&updated).map_err(|error| error.to_string())?;
+    let Some(dir) = host.world_dir() else {
+        return Err("this server has no world folder".to_owned());
+    };
+    let destination = dir.join(BOOK_FILE);
+    if let Some(parent) = destination.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let temporary = destination.with_extension("json.tmp");
+    std::fs::write(&temporary, json.as_bytes()).map_err(|error| error.to_string())?;
+    std::fs::rename(&temporary, &destination).map_err(|error| error.to_string())?;
+    if let Ok(mut slot) = BOOK.write() {
+        *slot = Some(Arc::new(updated));
+    }
+    mark_all_dirty(host);
+    let _ = player.tell(
+        host,
+        Text::literal(format!("moved {quest} to ({x}, {y})")),
+    );
+    Ok(())
+}
+
+fn flush_dirty(host: &mut dyn ServerHost) {    if dirty().lock().map_or(true, |set| set.is_empty()) {
         return;
     }
     let pending = dirty().lock().map(|set| set.clone()).unwrap_or_default();
@@ -524,6 +585,13 @@ impl Hooks for BetterQuesting {
         );
         send_snapshot(host, player);
         send_party(host, player);
+        send_server_packet(
+            host,
+            player,
+            &ServerQuestPacket::EditMode {
+                enabled: edit_enabled(),
+            },
+        );
     }
 
     fn item_picked_up_post(
@@ -631,6 +699,74 @@ impl Hooks for BetterQuesting {
         Flow::Continue
     }
 
+    fn player_xp_level_change(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut PlayerXpLevelChangeEvent<'_>,
+    ) -> Flow {
+        if event.cancelled || event.levels <= 0 {
+            return Flow::Continue;
+        }
+        observe(
+            host,
+            event.player,
+            QuestEvent::Experience {
+                amount: event.levels as u32,
+                levels: true,
+            },
+        );
+        Flow::Continue
+    }
+
+    fn bucket_empty(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut BucketEmptyEvent<'_>,
+    ) -> Flow {
+        if event.cancelled {
+            return Flow::Continue;
+        }
+        if let Ok(fluid) = ResourceId::new(event.fluid) {
+            // A poured bucket is one thousand millibuckets; that is the only fluid
+            // volume this SDK reports without an inventory-wide fluid scan.
+            observe(
+                host,
+                event.player,
+                QuestEvent::Fluid {
+                    fluid,
+                    amount: 1000,
+                },
+            );
+        }
+        Flow::Continue
+    }
+
+    fn use_item_on_block(
+        &self,
+        host: HostSide<'_>,
+        event: &mut UseItemOnBlockEvent<'_>,
+    ) -> Flow {
+        let HostSide::Server(host) = host else {
+            return Flow::Continue;
+        };
+        // The block phase runs once per click; the item phases can run again after a
+        // fallthrough, which would double-count an `interact_item` task.
+        if event.phase != UsePhase::Block {
+            return Flow::Continue;
+        }
+        let Some(stack) = event.click.stack else {
+            return Flow::Continue;
+        };
+        if let Some(item) = stack_resource(host, stack) {
+            observe(
+                host,
+                event.click.player,
+                QuestEvent::InteractItem { item, count: 1 },
+            );
+        }
+        Flow::Continue
+    }
+
     fn player_inventory_changed(
         &self,
         host: &mut dyn ServerHost,
@@ -723,6 +859,20 @@ impl Hooks for BetterQuesting {
                 continue;
             };
             let now = now_seconds(host, player);
+            // A party member may have completed a quest since the last tick: apply it before
+            // evaluating, so online members unlock dependents in real time instead of at login.
+            let shared = player_identity(host, player)
+                .and_then(|identity| {
+                    parties()
+                        .lock()
+                        .ok()
+                        .map(|manager| manager.apply_shared(&identity, &mut progress))
+                })
+                .unwrap_or_default();
+            if !shared.is_empty() {
+                notify_completed(host, player, &engine, &shared);
+                mark_dirty(host, player);
+            }
             if meeting_due {
                 scan_meetings(host, player, &mut progress, &engine);
             }
@@ -1245,6 +1395,48 @@ fn run_user(
             }
             send_lines(host, player, vec![format!("checked {quest} task {index}")])
         }
+        UserCommand::Submit { quest, task } => {
+            let Some(book) = book() else {
+                return Err(Box::new(Text::literal("the quest book is not loaded")));
+            };
+            let Some(mut progress) = load_progress(host, player) else {
+                return Err(Box::new(Text::literal("the book is not loaded")));
+            };
+            let engine = Engine::new(book);
+            let now = now_seconds(host, player);
+            let outcome = {
+                let mut claim = InventoryClaim::new(host, player);
+                engine.submit_task(&mut progress, &mut claim, &quest, task as usize, now)
+            };
+            let outcome = outcome.map_err(|error| Box::new(Text::literal(error.to_string())))?;
+            save_progress(host, player, progress.clone());
+            if !outcome.completed.is_empty() {
+                notify_completed(host, player, &engine, &outcome.completed);
+            }
+            let _ = auto_claim(
+                host,
+                player,
+                &mut progress,
+                &engine,
+                &outcome.completed,
+                now,
+            );
+            save_progress(host, player, progress);
+            let handed = outcome
+                .handed_in
+                .iter()
+                .map(|item| format!("{} x{}", item.item, item.count))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let line = if handed.is_empty() {
+                format!("scanned {quest} task {task}")
+            } else if outcome.done {
+                format!("handed in {handed}; task {task} is complete")
+            } else {
+                format!("handed in {handed}; task {task} is partly done")
+            };
+            send_lines(host, player, vec![line])
+        }
         UserCommand::Party(action) => {
             let identity = player_identity(host, player)
                 .ok_or_else(|| Box::new(Text::literal("could not identify the player")))?;
@@ -1560,6 +1752,28 @@ fn run_admin(
             mark_all_dirty(host);
             Ok(1)
         }
+        AdminCommand::Edit { enabled } => {
+            let enabled = enabled.unwrap_or(!edit_enabled());
+            EDIT_MODE.store(u64::from(enabled), Ordering::Relaxed);
+            for player in host.players().server_players() {
+                send_server_packet(
+                    host,
+                    player,
+                    &ServerQuestPacket::EditMode { enabled },
+                );
+            }
+            let line = if enabled {
+                "edit mode on: drag a quest node to move it; changes are saved to the world book"
+            } else {
+                "edit mode off"
+            };
+            if let Some(player) = source {
+                send_lines(host, player, vec![line.to_owned()])
+            } else {
+                println!("{MOD_ID}: {line}");
+                Ok(1)
+            }
+        }
         AdminCommand::PartyList => {
             let manager = parties()
                 .lock()
@@ -1791,6 +2005,19 @@ fn notify_completed(
                 entry.title
             )),
         );
+        // A short action-bar line plus the level-up chime makes a completion noticeable
+        // without taking over the chat, matching BetterQuesting's completion feel.
+        let _ = player.action_bar(
+            host,
+            Text::literal(format!("✔ {}", entry.title)),
+        );
+        let _ = player.play_sound(
+            host,
+            "minecraft:entity.player.levelup",
+            SoundSource::Master,
+            0.7,
+            1.35,
+        );
     }
 }
 
@@ -1810,6 +2037,12 @@ fn tell_claim(host: &mut dyn ServerHost, player: PlayerRef, outcome: &ClaimOutco
     }
     if outcome.repeated {
         parts.push("quest repeats".to_owned());
+    }
+    if !outcome.dropped.is_empty() {
+        parts.push(format!(
+            "{} stack(s) dropped at your feet (full inventory)",
+            outcome.dropped.len()
+        ));
     }
     let summary = if parts.is_empty() {
         "claim recorded".to_owned()
@@ -2050,14 +2283,90 @@ impl ClaimHost for InventoryClaim<'_> {
                     });
                 };
                 left -= amount;
-                if self.player.give_stack(self.host, stack).is_err() {
-                    return Err(EngineError::HostRefused {
-                        operation: "give reward",
-                    });
+                match self.player.give_stack(self.host, stack) {
+                    Ok(None) => {}
+                    Ok(Some(leftover)) => {
+                        // The inventory filled between the check and the give: place the
+                        // remainder at the player's feet instead of dropping it on the floor.
+                        let Some(position) = self.player.entity().position(self.host) else {
+                            return Err(EngineError::HostRefused {
+                                operation: "place an overflowing reward",
+                            });
+                        };
+                        let Some(level) = self.player.entity().level(self.host) else {
+                            return Err(EngineError::HostRefused {
+                                operation: "place an overflowing reward",
+                            });
+                        };
+                        if level
+                            .spawn_item(
+                                self.host,
+                                position[0],
+                                position[1] + 0.5,
+                                position[2],
+                                leftover,
+                                10,
+                            )
+                            .is_err()
+                        {
+                            return Err(EngineError::HostRefused {
+                                operation: "place an overflowing reward",
+                            });
+                        }
+                    }
+                    Err(_) => {
+                        return Err(EngineError::HostRefused {
+                            operation: "give reward",
+                        });
+                    }
                 }
             }
         }
         Ok(())
+    }
+
+    fn can_drop(&self) -> bool {
+        true
+    }
+
+    fn drop_stack(&mut self, spec: &ItemStackSpec) -> bool {
+        let Some(key) = self.key(&spec.item) else {
+            return false;
+        };
+        // A component/NBT reward cannot be rebuilt from this SDK yet; refuse instead of
+        // handing out a different stack.
+        if spec.nbt.is_some() {
+            return false;
+        }
+        let max = self.host.max_stack_size(key).unwrap_or(64).max(1);
+        let Some(position) = self.player.entity().position(self.host) else {
+            return false;
+        };
+        let Some(level) = self.player.entity().level(self.host) else {
+            return false;
+        };
+        let mut left = spec.count.get();
+        while left > 0 {
+            let amount = left.min(max);
+            let Some(stack) = ItemStack::new(key, amount) else {
+                return false;
+            };
+            left -= amount;
+            if level
+                .spawn_item(
+                    self.host,
+                    position[0],
+                    position[1] + 0.5,
+                    position[2],
+                    stack,
+                    10,
+                )
+                .is_err()
+            {
+                return false;
+            }
+        }
+        true
     }
 
     fn add_experience(&mut self, amount: NonZeroU32, levels: bool) {

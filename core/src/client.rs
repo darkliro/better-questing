@@ -67,6 +67,8 @@ pub struct ClientQuestState {
     pub error: Option<(String, String)>,
     /// The last claim summary the server sent.
     pub last_claim: Option<String>,
+    /// Whether an operator turned on node editing for this book.
+    pub edit_mode: bool,
     /// Bumped on every received snapshot or delta so a renderer knows to rebuild rows.
     pub revision: u64,
 }
@@ -91,6 +93,7 @@ impl ClientQuestState {
             welcome: None,
             error: None,
             last_claim: None,
+            edit_mode: false,
             revision: 0,
         }
     }
@@ -189,6 +192,10 @@ impl ClientQuestState {
                 self.rebuild_party_view();
                 self.revision = self.revision.wrapping_add(1);
             }
+            ServerQuestPacket::EditMode { enabled } => {
+                self.edit_mode = enabled;
+                self.revision = self.revision.wrapping_add(1);
+            }
             ServerQuestPacket::Error { code, message } => {
                 self.error = Some((code, message));
             }
@@ -280,18 +287,48 @@ impl ClientQuestState {
     }
 
     /// One row label per chapter, with its done and total counts.
+    ///
+    /// While a text search is active, a chapter row also shows how many quests match in
+    /// *that* chapter, so the search is global even though the canvas shows one chapter.
     pub fn chapter_labels(&self) -> Vec<String> {
+        let matches = self.chapter_match_counts();
+        let searching = !self.ui.filter.text.is_empty();
         self.chapters()
             .iter()
-            .map(|chapter| {
-                if chapter.claimable > 0 {
+            .enumerate()
+            .map(|(index, chapter)| {
+                let base = if chapter.claimable > 0 {
                     format!(
                         "{}  {}/{}  (+{})",
                         chapter.title, chapter.done, chapter.total, chapter.claimable
                     )
                 } else {
                     format!("{}  {}/{}", chapter.title, chapter.done, chapter.total)
+                };
+                match (searching, matches.get(index).copied()) {
+                    (true, Some(hits)) => format!("{base}  [{hits}]"),
+                    _ => base,
                 }
+            })
+            .collect()
+    }
+
+    /// How many quests of each chapter pass the current filter.
+    ///
+    /// The index matches [`chapters`](Self::chapters). An unsynced client reports zeros.
+    pub fn chapter_match_counts(&self) -> Vec<usize> {
+        let (Some(book), Some(progress), Some(engine)) = (
+            self.book.as_ref(),
+            self.progress.as_ref(),
+            self.engine.as_ref(),
+        ) else {
+            return vec![0; self.chapters().len()];
+        };
+        book.chapters()
+            .iter()
+            .map(|chapter| {
+                let canvas = crate::ui::ChapterCanvasView::build(book, chapter, progress, engine);
+                self.ui.filter.apply(&canvas).len()
             })
             .collect()
     }
@@ -406,6 +443,11 @@ impl ClientQuestState {
     /// Resize the camera's screen rectangle without moving the graph.
     pub fn set_viewport(&mut self, view: Rect) {
         self.ui.viewport.view = view;
+    }
+
+    /// Consume a pending cross-chapter focus, so the screen does not re-fit over it.
+    pub fn take_pending_focus(&mut self) -> bool {
+        std::mem::take(&mut self.ui.pending_focus)
     }
 
     fn refresh_ui(&mut self) {
@@ -655,5 +697,99 @@ mod tests {
         let mut client = ClientQuestState::new(Rect::new(0, 0, 640, 480));
         client.receive(snapshot_packet(&book, &progress));
         assert_eq!(client.chapters()[0].total, 0);
+    }
+
+    fn cross_chapter_book() -> QuestBook {
+        let first = Quest::new(QuestId::new("a1").unwrap(), "Alpha")
+            .at(0, 0)
+            .task(Task::Checkbox { label: "a".into() });
+        let second = Quest::new(QuestId::new("b1").unwrap(), "Beta")
+            .at(900, 900)
+            .task(Task::Checkbox { label: "b".into() })
+            .requires(QuestId::new("a1").unwrap());
+        QuestBook::new([
+            Chapter::new(ChapterId::new("a").unwrap(), "A").quest(first),
+            Chapter::new(ChapterId::new("b").unwrap(), "B").quest(second),
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn a_prerequisite_in_another_chapter_switches_chapter_and_centres_the_node() {
+        let book = cross_chapter_book();
+        let mut progress = Progress::new();
+        progress.ensure(&book);
+        let mut client = ClientQuestState::new(Rect::new(0, 0, 640, 480));
+        client.receive(snapshot_packet(&book, &progress));
+        client.apply(UiIntent::SelectQuest(QuestId::new("a1").unwrap()));
+
+        let effects = client.apply(UiIntent::SelectQuest(QuestId::new("b1").unwrap()));
+        assert!(effects.contains(&UiEffect::ChapterChanged(ChapterId::new("b").unwrap())));
+        assert_eq!(client.active_chapter_index(), Some(1));
+        let canvas = client.canvas().expect("chapter b");
+        let node = canvas.node(&QuestId::new("b1").unwrap()).expect("b1");
+        let projected = client
+            .viewport()
+            .world_rect_to_screen(&node.rect)
+            .expect("projected");
+        let centre = (projected.x + projected.w / 2, projected.y + projected.h / 2);
+        assert!(
+            (centre.0 - 320).abs() <= 2 && (centre.1 - 240).abs() <= 2,
+            "the jump centres b1: {centre:?}"
+        );
+        assert!(
+            client.take_pending_focus(),
+            "the jump asked the screen to keep its camera"
+        );
+        assert!(!client.take_pending_focus());
+    }
+
+    #[test]
+    fn back_and_forward_walk_the_selection_history() {
+        let book = cross_chapter_book();
+        let mut progress = Progress::new();
+        progress.ensure(&book);
+        let mut client = ClientQuestState::new(Rect::new(0, 0, 640, 480));
+        client.receive(snapshot_packet(&book, &progress));
+        client.apply(UiIntent::SelectQuest(QuestId::new("a1").unwrap()));
+        client.apply(UiIntent::SelectQuest(QuestId::new("b1").unwrap()));
+        assert!(client.detail().unwrap().can_go_back);
+
+        client.apply(UiIntent::HistoryBack);
+        assert_eq!(client.ui.selected, Some(QuestId::new("a1").unwrap()));
+        assert_eq!(client.active_chapter_index(), Some(0));
+        assert!(client.detail().unwrap().can_go_forward);
+
+        client.apply(UiIntent::HistoryForward);
+        assert_eq!(client.ui.selected, Some(QuestId::new("b1").unwrap()));
+        assert!(!client.detail().unwrap().can_go_forward);
+    }
+
+    #[test]
+    fn a_search_reports_matches_per_chapter_in_the_sidebar() {
+        let book = cross_chapter_book();
+        let mut progress = Progress::new();
+        progress.ensure(&book);
+        let mut client = ClientQuestState::new(Rect::new(0, 0, 640, 480));
+        client.receive(snapshot_packet(&book, &progress));
+        client.set_search("eta");
+        assert_eq!(client.chapter_match_counts(), vec![0, 1]);
+        assert!(client.chapter_labels()[1].ends_with("[1]"));
+        // Beta is locked and Normal by default, so only Alpha is visible until it unlocks.
+        client.set_search("Alpha");
+        assert_eq!(client.chapter_match_counts(), vec![1, 0]);
+    }
+
+    #[test]
+    fn an_edit_mode_packet_reaches_the_cache() {
+        let book = cross_chapter_book();
+        let mut progress = Progress::new();
+        progress.ensure(&book);
+        let mut client = ClientQuestState::new(Rect::new(0, 0, 640, 480));
+        client.receive(snapshot_packet(&book, &progress));
+        assert!(!client.edit_mode);
+        client.receive(ServerQuestPacket::EditMode { enabled: true });
+        assert!(client.edit_mode);
+        assert!(client.revision >= 2);
     }
 }

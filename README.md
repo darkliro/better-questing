@@ -84,6 +84,7 @@ substitution, returned to the host for execution), `scoreboard`, `loot`, and
 /bq_user claimall
 /bq_user detect [quest]
 /bq_user check <quest> [task]
+/bq_user submit <quest> <task>
 /bq_user book
 /bq_user party create [perplayer|sharedonce] | invite <player> | join <id>
         | accept | decline <id> | leave | kick <player> | info
@@ -94,15 +95,20 @@ substitution, returned to the host for execution), `scoreboard`, `loot`, and
 /bq_admin claim_reset <player> <quest>
 /bq_admin import_gtnh <relative-path>
 /bq_admin demo
+/bq_admin edit [on|off]
 /bq_admin party_list
 /bq_admin debug_book
 ```
 
-`/bq_admin demo` writes and loads a two-chapter sample book (checkbox, retrieval, crafting,
-block-break and meeting tasks, with item and choice rewards) straight into
-`<world>/better_questing/DefaultQuests.json`, so a fresh world shows the whole screen in one
-command. `/bq_admin import_gtnh` resolves its relative path under the same world folder, not
-under the server's working directory.
+`/bq_admin demo` writes and loads a two-chapter sample book (checkbox, retrieval, hand-in,
+crafting, block-break, meeting and repeatable tasks, with item, XP and choice rewards plus a
+cross-chapter main quest) straight into `<world>/better_questing/DefaultQuests.json`, so a
+fresh world shows the whole screen in one command. `/bq_admin import_gtnh` resolves its
+relative path under the same world folder, not under the server's working directory.
+
+`/bq_admin edit on` turns on node editing for operators: drag a quest node on the canvas and
+the new position is validated, written atomically to the same `DefaultQuests.json` and pushed
+to every client. `/bq_admin edit off` (or a bare `/bq_admin edit` to toggle) ends it.
 
 `/bq_admin` requires an operator. `import_gtnh` refuses absolute paths, `..`,
 empty segments and Windows separators, backs up the previous book, writes the

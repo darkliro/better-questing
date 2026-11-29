@@ -355,6 +355,19 @@ pub trait ClaimHost {
     /// Add every stack, or nothing.
     fn give_all(&mut self, stacks: &[ItemStackSpec]) -> Result<(), EngineError>;
 
+    /// Whether [`ClaimHost::drop_stack`] can place a stack in the world.
+    fn can_drop(&self) -> bool {
+        false
+    }
+
+    /// Drop one reward stack at the player, so a full inventory never loses it.
+    ///
+    /// The engine only calls this when `can_drop` is true and the stack does not fit.
+    fn drop_stack(&mut self, stack: &ItemStackSpec) -> bool {
+        let _ = stack;
+        false
+    }
+
     /// Award experience points or levels.
     fn add_experience(&mut self, amount: NonZeroU32, levels: bool);
 
@@ -447,6 +460,8 @@ pub enum EngineError {
         /// What the host was doing.
         operation: &'static str,
     },
+    /// A submit found nothing of the requested item in the inventory.
+    NothingToSubmit,
 }
 
 impl fmt::Display for EngineError {
@@ -470,6 +485,7 @@ impl fmt::Display for EngineError {
             }
             Self::UnresolvedLoot { table } => write!(f, "loot table {table} is not known here"),
             Self::HostRefused { operation } => write!(f, "the host refused {operation}"),
+            Self::NothingToSubmit => f.write_str("there is nothing to hand in"),
         }
     }
 }
@@ -494,6 +510,20 @@ pub struct ClaimOutcome {
     pub scoreboard: Vec<(String, i32)>,
     /// Whether the quest reset for another round.
     pub repeated: bool,
+    /// Stacks that did not fit and were dropped at the player instead.
+    pub dropped: Vec<ItemStackSpec>,
+}
+
+/// What a partial retrieval submission did.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct SubmitOutcome {
+    /// The items handed in by this call.
+    pub handed_in: Vec<ItemRequirement>,
+    /// Whether the task is now satisfied.
+    pub done: bool,
+    /// Quests that became complete because of this submission.
+    pub completed: Vec<QuestId>,
 }
 
 /// The progression engine for one book.
@@ -757,6 +787,118 @@ impl Engine {
         Ok(self.evaluate_at(progress, position, now))
     }
 
+    /// Hand in as much of a retrieval (or experience) task as the player has.
+    ///
+    /// BetterQuesting's consume tasks are settled by the player: a partial hand-in removes
+    /// what is available, adds it to the persisted counters, and leaves the rest for a later
+    /// submission. Non-consume retrieval tasks are scan-only, so submitting them behaves like
+    /// [`Engine::detect`] for that one task: nothing leaves the inventory.
+    pub fn submit_task(
+        &self,
+        progress: &mut Progress,
+        host: &mut dyn ClaimHost,
+        quest_id: &QuestId,
+        task_index: usize,
+        now: u64,
+    ) -> Result<SubmitOutcome, EngineError> {
+        let quest = self
+            .book
+            .quest(quest_id)
+            .ok_or_else(|| EngineError::UnknownQuest {
+                quest: quest_id.clone(),
+            })?;
+        let Some(task) = quest.tasks.get(task_index) else {
+            return Err(EngineError::NotInitialized {
+                quest: quest_id.clone(),
+            });
+        };
+        progress.ensure(&self.book);
+        let Some(state) = progress
+            .quests
+            .get_mut(quest_id)
+            .and_then(|state| state.tasks.get_mut(task_index))
+        else {
+            return Err(EngineError::NotInitialized {
+                quest: quest_id.clone(),
+            });
+        };
+
+        let mut handed_in = Vec::new();
+        match task {
+            Task::Retrieval {
+                items,
+                consume: true,
+                ..
+            } => {
+                for requirement in items {
+                    let key = requirement.item.to_string();
+                    let missing = requirement.count.get().saturating_sub(state.count(&key));
+                    if missing == 0 {
+                        continue;
+                    }
+                    let available = host.item_count(&requirement.item);
+                    let take = missing.min(available);
+                    if take == 0 {
+                        continue;
+                    }
+                    handed_in.push(ItemRequirement::new(
+                        requirement.item.clone(),
+                        NonZeroU32::new(take).unwrap_or(NonZeroU32::MIN),
+                    ));
+                }
+                if handed_in.is_empty() {
+                    return Err(EngineError::NothingToSubmit);
+                }
+                host.take_many(&handed_in)?;
+                for requirement in &handed_in {
+                    state.add(&requirement.item.to_string(), requirement.count.get());
+                }
+            }
+            Task::Retrieval { items, .. } => {
+                // Display-only retrieval: scan the inventory, take nothing.
+                for requirement in items {
+                    state.raise_to(
+                        &requirement.item.to_string(),
+                        host.item_count(&requirement.item),
+                    );
+                }
+            }
+            Task::Experience {
+                amount,
+                levels,
+                consume: true,
+            } => {
+                let (points, level_count) = host.experience();
+                let held = if *levels { level_count } else { points };
+                let key = experience_key(*levels);
+                let missing = amount.get().saturating_sub(state.count(key));
+                let take = missing.min(held);
+                if take == 0 {
+                    return Err(EngineError::NothingToSubmit);
+                }
+                let take = NonZeroU32::new(take).unwrap_or(NonZeroU32::MIN);
+                host.take_experience(take, *levels)?;
+                state.add(key, take.get());
+            }
+            Task::Tag { consume: true, .. } | Task::Fluid { consume: true, .. } => {
+                return Err(EngineError::UnsupportedConsume { task: task_index });
+            }
+            _ => return Err(EngineError::UnsupportedConsume { task: task_index }),
+        }
+
+        let done = progress
+            .quests
+            .get(quest_id)
+            .and_then(|state| state.tasks.get(task_index))
+            .is_some_and(|state| task_satisfied(task, state, None));
+        let completed = self.evaluate_at(progress, None, now);
+        Ok(SubmitOutcome {
+            handed_in,
+            done,
+            completed,
+        })
+    }
+
     /// Detect every visible quest that has a detectable task.
     pub fn detect_all(
         &self,
@@ -920,7 +1062,19 @@ impl Engine {
                 return Err(EngineError::InsufficientExperience);
             }
         }
-        if !granted.iter().all(|stack| host.can_accept(stack)) {
+        // Split the rewards the inventory can take from the overflow. A host that can drop
+        // stacks at the player keeps the claim possible; otherwise it is refused intact, so a
+        // full inventory never silently loses a reward.
+        let mut fitting = Vec::new();
+        let mut overflow = Vec::new();
+        for stack in granted {
+            if host.can_accept(&stack) {
+                fitting.push(stack);
+            } else {
+                overflow.push(stack);
+            }
+        }
+        if !overflow.is_empty() && !host.can_drop() {
             return Err(EngineError::InventoryFull);
         }
 
@@ -936,11 +1090,18 @@ impl Engine {
                     operation: "take experience",
                 })?;
         }
-        if !granted.is_empty() {
-            host.give_all(&granted)
+        if !fitting.is_empty() {
+            host.give_all(&fitting)
                 .map_err(|_| EngineError::HostRefused {
                     operation: "give items",
                 })?;
+        }
+        for stack in &overflow {
+            if !host.drop_stack(stack) {
+                return Err(EngineError::HostRefused {
+                    operation: "drop an overflowing reward",
+                });
+            }
         }
         if let Some((amount, levels)) = experience {
             host.add_experience(amount, levels);
@@ -977,13 +1138,14 @@ impl Engine {
         }
 
         Ok(ClaimOutcome {
-            granted,
+            granted: fitting,
             consumed,
             experience,
             unlocked,
             commands,
             scoreboard,
             repeated,
+            dropped: overflow,
         })
     }
 
@@ -1402,6 +1564,10 @@ pub mod testing {
         pub scoreboard: BTreeMap<String, i32>,
         /// Command variables.
         pub variables: BTreeMap<String, String>,
+        /// Whether the host can drop overflow stacks at the player.
+        pub allow_drop: bool,
+        /// Stacks the host dropped instead of refusing a claim.
+        pub dropped: Vec<ItemStackSpec>,
     }
 
     impl FakeHost {
@@ -1512,6 +1678,18 @@ pub mod testing {
 
         fn command_variables(&self) -> BTreeMap<String, String> {
             self.variables.clone()
+        }
+
+        fn can_drop(&self) -> bool {
+            self.allow_drop
+        }
+
+        fn drop_stack(&mut self, stack: &ItemStackSpec) -> bool {
+            if !self.allow_drop {
+                return false;
+            }
+            self.dropped.push(stack.clone());
+            true
         }
     }
 }
@@ -1663,5 +1841,150 @@ mod tests {
         assert_eq!(task_percent(&task, &state, None), 33);
         state.add("minecraft:zombie", 2);
         assert_eq!(task_percent(&task, &state, None), 100);
+    }
+
+    fn submit_book(consume: bool) -> (Arc<QuestBook>, QuestId) {
+        let id = QuestId::new("a").unwrap();
+        let quest = Quest::new(id.clone(), "A")
+            .task(Task::Retrieval {
+                items: vec![crate::model::ItemRequirement::new(
+                    ResourceId::new("minecraft:stone").unwrap(),
+                    nz(5),
+                )],
+                consume,
+                ignore_nbt: true,
+                partial_match: true,
+                detect: !consume,
+            })
+            .reward(Reward::Item {
+                items: vec![ItemStackSpec::new(
+                    ResourceId::new("minecraft:stone").unwrap(),
+                    nz(2),
+                )],
+            });
+        let book =
+            QuestBook::new([Chapter::new(ChapterId::new("one").unwrap(), "One").quest(quest)])
+                .unwrap();
+        (Arc::new(book), id)
+    }
+
+    #[test]
+    fn a_consume_task_is_handed_in_partially_and_persists() {
+        let (book, id) = submit_book(true);
+        let engine = Engine::new(book);
+        let mut progress = Progress::new();
+        let mut host = testing::FakeHost::with_capacity(64);
+        host.put("minecraft:stone", 2);
+
+        let first = engine
+            .submit_task(&mut progress, &mut host, &id, 0, 0)
+            .unwrap();
+        assert_eq!(first.handed_in.len(), 1);
+        assert_eq!(first.handed_in[0].count.get(), 2);
+        assert!(!first.done);
+        assert_eq!(
+            host.item_count(&ResourceId::new("minecraft:stone").unwrap()),
+            0
+        );
+        assert_eq!(
+            progress.get(&id).unwrap().tasks[0].count("minecraft:stone"),
+            2
+        );
+
+        // Nothing left: the hand-in is refused, and the counters stay where they were.
+        assert_eq!(
+            engine.submit_task(&mut progress, &mut host, &id, 0, 0),
+            Err(EngineError::NothingToSubmit)
+        );
+        assert_eq!(
+            progress.get(&id).unwrap().tasks[0].count("minecraft:stone"),
+            2
+        );
+
+        host.put("minecraft:stone", 5);
+        let second = engine
+            .submit_task(&mut progress, &mut host, &id, 0, 0)
+            .unwrap();
+        assert_eq!(second.handed_in[0].count.get(), 3);
+        assert!(second.done);
+        assert_eq!(second.completed, vec![id.clone()]);
+        assert_eq!(
+            host.item_count(&ResourceId::new("minecraft:stone").unwrap()),
+            2
+        );
+    }
+
+    #[test]
+    fn a_detect_only_task_is_scanned_without_consuming() {
+        let (book, id) = submit_book(false);
+        let engine = Engine::new(book);
+        let mut progress = Progress::new();
+        let mut host = testing::FakeHost::with_capacity(64);
+        host.put("minecraft:stone", 5);
+        let outcome = engine
+            .submit_task(&mut progress, &mut host, &id, 0, 0)
+            .unwrap();
+        assert!(outcome.handed_in.is_empty());
+        assert!(outcome.done);
+        assert_eq!(
+            host.item_count(&ResourceId::new("minecraft:stone").unwrap()),
+            5
+        );
+    }
+
+    #[test]
+    fn a_consuming_experience_task_hands_in_what_the_player_has() {
+        let id = QuestId::new("a").unwrap();
+        let quest = Quest::new(id.clone(), "A").task(Task::Experience {
+            amount: nz(30),
+            levels: false,
+            consume: true,
+        });
+        let engine = Engine::new(Arc::new(
+            QuestBook::new([Chapter::new(ChapterId::new("one").unwrap(), "One").quest(quest)])
+                .unwrap(),
+        ));
+        let mut progress = Progress::new();
+        let mut host = testing::FakeHost::with_capacity(8);
+        host.experience = 12;
+        let outcome = engine
+            .submit_task(&mut progress, &mut host, &id, 0, 0)
+            .unwrap();
+        assert_eq!(outcome.handed_in.len(), 0);
+        assert_eq!(host.experience, 0);
+        assert!(!outcome.done);
+        assert_eq!(
+            progress.get(&id).unwrap().tasks[0].count("experience:points"),
+            12
+        );
+    }
+
+    #[test]
+    fn a_full_inventory_drops_the_overflow_instead_of_losing_it() {
+        let (book, id) = submit_book(false);
+        let engine = Engine::new(book);
+        let mut progress = Progress::new();
+        engine.force_complete(&mut progress, &id).unwrap();
+        let mut host = testing::FakeHost::with_capacity(0);
+        host.allow_drop = true;
+        let outcome = engine.claim(&mut progress, &mut host, &id, None).unwrap();
+        assert!(outcome.granted.is_empty());
+        assert_eq!(outcome.dropped.len(), 1);
+        assert_eq!(outcome.dropped[0].item.to_string(), "minecraft:stone");
+        assert_eq!(progress.status(&id), QuestStatus::Claimed);
+    }
+
+    #[test]
+    fn a_full_inventory_without_drop_support_refuses_the_claim_intact() {
+        let (book, id) = submit_book(false);
+        let engine = Engine::new(book);
+        let mut progress = Progress::new();
+        engine.force_complete(&mut progress, &id).unwrap();
+        let mut host = testing::FakeHost::with_capacity(0);
+        assert_eq!(
+            engine.claim(&mut progress, &mut host, &id, None),
+            Err(EngineError::InventoryFull)
+        );
+        assert_eq!(progress.status(&id), QuestStatus::Complete);
     }
 }

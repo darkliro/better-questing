@@ -340,6 +340,22 @@ pub enum ClientQuestPacket {
         /// The quest, or all.
         quest: Option<QuestId>,
     },
+    /// Hand in what the player has of one consuming retrieval or experience task.
+    Submit {
+        /// The quest.
+        quest: QuestId,
+        /// The task index.
+        task: u32,
+    },
+    /// Move a quest node while an operator has edit mode on.
+    MoveQuest {
+        /// The quest.
+        quest: QuestId,
+        /// Its new graph position.
+        x: i32,
+        /// Its new graph position.
+        y: i32,
+    },
     /// Tick a checkbox task.
     Check {
         /// The quest.
@@ -413,6 +429,11 @@ pub enum ServerQuestPacket {
         /// The invitations this player received, even while they are in no party.
         #[serde(default)]
         invites: Vec<PartyInviteInfo>,
+    },
+    /// Whether this player's book is in node-editing mode.
+    EditMode {
+        /// The mode.
+        enabled: bool,
     },
     /// A refused request.
     Error {
@@ -630,6 +651,15 @@ mod tests {
             },
             ClientQuestPacket::RequestSnapshot,
             ClientQuestPacket::Detect { quest: None },
+            ClientQuestPacket::Submit {
+                quest: QuestId::new("a").unwrap(),
+                task: 1,
+            },
+            ClientQuestPacket::MoveQuest {
+                quest: QuestId::new("a").unwrap(),
+                x: -30,
+                y: 240,
+            },
             ClientQuestPacket::Check {
                 quest: QuestId::new("a").unwrap(),
                 task: 0,

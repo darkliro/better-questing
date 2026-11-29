@@ -80,6 +80,27 @@ pub fn demo_book() -> QuestBook {
             options: vec![stack("minecraft:apple", 2), stack("minecraft:bread", 2)],
         });
 
+    let supply = Quest::new(qid("demo_supply"), "Hand in supplies")
+        .with_description(
+            "Bring four oak logs and press the task row to hand them in. The quest repeats \
+             after a minute, and a full inventory drops overflow at your feet.",
+        )
+        .with_icon(id("minecraft:chest"))
+        .at(288, 0)
+        .task(Task::Retrieval {
+            items: vec![ItemRequirement::new(id("minecraft:oak_log"), nz(4))],
+            consume: true,
+            ignore_nbt: true,
+            partial_match: true,
+            detect: false,
+        })
+        .repeatable(crate::model::RepeatPolicy::new(60))
+        .requires(qid("demo_table"))
+        .reward(Reward::Experience {
+            amount: nz(1),
+            levels: true,
+        });
+
     let stone = Quest::new(qid("demo_stone"), "Stone breaker")
         .with_description("Mine sixteen stone blocks anywhere.")
         .with_icon(id("minecraft:stone"))
@@ -109,20 +130,40 @@ pub fn demo_book() -> QuestBook {
             items: vec![stack("minecraft:emerald", 1)],
         });
 
+    let milestone = Quest::new(qid("demo_milestone"), "The main line")
+        .with_description(
+            "A cross-chapter major quest: it needs quests from both chapters and runs a \
+             server command with your name substituted when claimed.",
+        )
+        .with_icon(id("minecraft:netherrack"))
+        .at(192, 0)
+        .main_quest()
+        .task(Task::Checkbox {
+            label: "Read the milestone".to_owned(),
+        })
+        .requires(qid("demo_supply"))
+        .requires(qid("demo_stone"))
+        .reward(Reward::Command {
+            command: "say {PLAYER} reached the demo milestone".to_owned(),
+            title: Some("Announce the milestone".to_owned()),
+        });
+
     let first = Chapter::new(cid("demo_start"), "Getting started")
         .with_description("The basics: manual ticks, inventory detection and crafting.")
         .with_icon(id("minecraft:crafting_table"))
         .with_order(0)
         .quest(welcome)
         .quest(gather)
-        .quest(table);
+        .quest(table)
+        .quest(supply);
 
     let second = Chapter::new(cid("demo_world"), "Out in the world")
         .with_description("Server-observed objectives: block breaks and meetings.")
         .with_icon(id("minecraft:grass_block"))
         .with_order(1)
         .quest(stone)
-        .quest(villager);
+        .quest(villager)
+        .quest(milestone);
 
     QuestBook::new([first, second]).unwrap_or_else(|_| {
         let fallback = Chapter::new(cid("demo"), "Demo")
@@ -140,7 +181,7 @@ mod tests {
     fn the_demo_book_has_two_chapters_and_every_promised_task() {
         let book = demo_book();
         assert_eq!(book.chapters().len(), 2);
-        assert!(book.len() >= 5, "a rich demo has five quests");
+        assert!(book.len() >= 7, "a rich demo has seven quests");
         let tasks: Vec<&str> = book
             .quests_in_order()
             .flat_map(|quest| quest.tasks.iter())
@@ -158,6 +199,26 @@ mod tests {
             book.quests_in_order()
                 .any(|quest| quest.requires.len() >= 2),
             "the graph must show a branching prerequisite"
+        );
+        assert!(
+            book.quests_in_order().any(|quest| quest.is_repeatable()),
+            "the demo must show the repeatable state"
+        );
+        assert!(
+            book.quests_in_order()
+                .any(|quest| quest.tasks.iter().any(|task| task.consumes())),
+            "the demo must show a hand-in task"
+        );
+        assert!(
+            book.quests_in_order().any(|quest| quest
+                .rewards
+                .iter()
+                .any(|reward| matches!(reward, Reward::Command { .. }))),
+            "the demo must show command substitution"
+        );
+        assert!(
+            book.quests_in_order().filter(|quest| quest.is_main).count() >= 2,
+            "the demo shows main quests in both chapters"
         );
     }
 

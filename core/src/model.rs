@@ -796,6 +796,11 @@ pub enum BookError {
         /// The quest.
         quest: QuestId,
     },
+    /// A quest named by an edit does not exist.
+    UnknownQuest {
+        /// The missing quest.
+        quest: QuestId,
+    },
     /// A prerequisite names no quest in the book.
     UnknownPrerequisite {
         /// The quest that lists it.
@@ -862,6 +867,7 @@ impl fmt::Display for BookError {
             Self::DuplicateChapter { id } => write!(f, "duplicate chapter id {id}"),
             Self::DuplicateQuest { id } => write!(f, "duplicate quest id {id}"),
             Self::EmptyTasks { quest } => write!(f, "quest {quest} has no task"),
+            Self::UnknownQuest { quest } => write!(f, "unknown quest {quest}"),
             Self::UnknownPrerequisite {
                 quest,
                 prerequisite,
@@ -1071,6 +1077,52 @@ impl QuestBook {
     /// The chapters, in declaration order.
     pub fn chapters(&self) -> &[Chapter] {
         &self.chapters
+    }
+
+    /// The same book with `quest` moved to `(x, y)`.
+    ///
+    /// Positions are presentation data, so the move never changes tasks, rewards or
+    /// prerequisites; the result still goes through full validation, which lets an editor
+    /// write a moved book back without keeping a second copy of the invariants.
+    pub fn place_quest(&self, quest: &QuestId, x: i32, y: i32) -> Result<Self, BookError> {
+        let (chapter_index, quest_index) =
+            *self
+                .index
+                .get(quest)
+                .ok_or_else(|| BookError::UnknownQuest {
+                    quest: quest.clone(),
+                })?;
+        let mut chapters = self.chapters.clone();
+        if let Some(entry) = chapters
+            .get_mut(chapter_index)
+            .and_then(|chapter| chapter.quests.get_mut(quest_index))
+        {
+            entry.position = (x, y);
+        }
+        Self::new(chapters)
+    }
+
+    /// The same book with `quest` renamed, for an editor's title field.
+    pub fn rename_quest(
+        &self,
+        quest: &QuestId,
+        title: impl Into<String>,
+    ) -> Result<Self, BookError> {
+        let (chapter_index, quest_index) =
+            *self
+                .index
+                .get(quest)
+                .ok_or_else(|| BookError::UnknownQuest {
+                    quest: quest.clone(),
+                })?;
+        let mut chapters = self.chapters.clone();
+        if let Some(entry) = chapters
+            .get_mut(chapter_index)
+            .and_then(|chapter| chapter.quests.get_mut(quest_index))
+        {
+            entry.title = title.into();
+        }
+        Self::new(chapters)
     }
 
     /// The chapter with `id`.
@@ -1343,5 +1395,26 @@ mod tests {
         }
         assert_eq!(Visibility::from_gtnh(3), Visibility::Hidden);
         assert_eq!(Visibility::from_gtnh(9), Visibility::Normal);
+    }
+
+    #[test]
+    fn moving_a_quest_keeps_the_book_valid_and_the_rest_untouched() {
+        let quest = Quest::new(QuestId::new("a").unwrap(), "A")
+            .at(0, 0)
+            .task(Task::Checkbox { label: "ok".into() });
+        let book =
+            QuestBook::new([Chapter::new(ChapterId::new("one").unwrap(), "One").quest(quest)])
+                .unwrap();
+        let moved = book
+            .place_quest(&QuestId::new("a").unwrap(), 120, -40)
+            .unwrap();
+        let entry = moved.quest(&QuestId::new("a").unwrap()).unwrap();
+        assert_eq!(entry.position, (120, -40));
+        assert_eq!(entry.tasks.len(), 1);
+        assert_eq!(book.len(), moved.len());
+        assert!(matches!(
+            book.place_quest(&QuestId::new("missing").unwrap(), 0, 0),
+            Err(BookError::UnknownQuest { .. })
+        ));
     }
 }

@@ -474,6 +474,8 @@ pub struct TaskDetailView {
     pub can_detect: bool,
     /// Whether the Check button is enabled.
     pub can_check: bool,
+    /// Whether the row can be handed in (a consuming retrieval or experience task).
+    pub can_submit: bool,
 }
 
 /// One reward row in the detail panel.
@@ -520,6 +522,12 @@ pub struct QuestDetailView {
     pub can_detect: bool,
     /// Whether the Check button applies to any task.
     pub can_check: bool,
+    /// Whether a consuming task can be handed in here.
+    pub can_submit: bool,
+    /// Whether there is an earlier quest in the navigation history.
+    pub can_go_back: bool,
+    /// Whether there is a later quest in the navigation history.
+    pub can_go_forward: bool,
     /// The choice option selected locally.
     pub selected_choice: Option<usize>,
 }
@@ -555,6 +563,12 @@ impl QuestDetailView {
                     done,
                     can_detect: matches!(task, Task::Retrieval { .. } | Task::Experience { .. }),
                     can_check: matches!(task, Task::Checkbox { .. }),
+                    can_submit: !done
+                        && matches!(
+                            task,
+                            Task::Retrieval { consume: true, .. }
+                                | Task::Experience { consume: true, .. }
+                        ),
                 }
             })
             .collect();
@@ -581,6 +595,7 @@ impl QuestDetailView {
             .collect();
         let can_detect = tasks.iter().any(|task| task.can_detect);
         let can_check = tasks.iter().any(|task| task.can_check);
+        let can_submit = tasks.iter().any(|task| task.can_submit);
         Some(Self {
             quest: quest.id.clone(),
             title: quest.title.clone(),
@@ -594,6 +609,9 @@ impl QuestDetailView {
                 && (choice_options.is_none() || selected_choice.is_some()),
             can_detect,
             can_check,
+            can_submit,
+            can_go_back: false,
+            can_go_forward: false,
             selected_choice,
         })
     }
@@ -624,6 +642,17 @@ pub enum DetailAction {
         /// The task index.
         task: u32,
     },
+    /// Hand in a consuming task with what the player carries.
+    SubmitTask {
+        /// The quest.
+        quest: QuestId,
+        /// The task index.
+        task: u32,
+    },
+    /// Navigate to the previous quest in history.
+    Back,
+    /// Navigate to the next quest in history.
+    Forward,
     /// Pick a choice-reward option.
     Choice {
         /// The quest.
@@ -699,6 +728,10 @@ pub struct DetailLayout {
     pub header: Rect,
     /// The fixed close button.
     pub close: Rect,
+    /// The history back button, in the header.
+    pub back: Rect,
+    /// The history forward button, in the header.
+    pub forward: Rect,
     /// The visible content band, under the header.
     pub content: Rect,
     /// The scrolled rows.
@@ -726,7 +759,14 @@ pub const DETAIL_LINE: i32 = 10;
 pub fn detail_layout(detail: &QuestDetailView, panel: Rect, scroll: i32) -> DetailLayout {
     let inner_w = (panel.w - DETAIL_PAD * 2).max(1);
     let close = Rect::new(panel.x + panel.w - 26, panel.y + 4, 18, 18);
-    let header = Rect::new(panel.x + DETAIL_PAD, panel.y + 4, (inner_w - 24).max(1), 14);
+    let forward = Rect::new(close.x - 20, panel.y + 4, 18, 18);
+    let back = Rect::new(forward.x - 20, panel.y + 4, 18, 18);
+    let header = Rect::new(
+        panel.x + DETAIL_PAD,
+        panel.y + 4,
+        (back.x - panel.x - DETAIL_PAD - 4).max(1),
+        14,
+    );
     let content_top = panel.y + DETAIL_HEADER;
 
     let chars = (inner_w / 6).max(8) as usize;
@@ -850,6 +890,18 @@ pub fn detail_layout(detail: &QuestDetailView, panel: Rect, scroll: i32) -> Deta
         rect: close,
         action: DetailAction::Close,
     }];
+    if detail.can_go_back {
+        hits.push(DetailHit {
+            rect: back,
+            action: DetailAction::Back,
+        });
+    }
+    if detail.can_go_forward {
+        hits.push(DetailHit {
+            rect: forward,
+            action: DetailAction::Forward,
+        });
+    }
     for row in &mut rows {
         row.rect.y -= scroll;
         let visible = row
@@ -864,14 +916,21 @@ pub fn detail_layout(detail: &QuestDetailView, panel: Rect, scroll: i32) -> Deta
                         quest: quest.clone(),
                     })
             }
-            DetailRowKind::Task(index) => detail
-                .tasks
-                .get(index)
-                .filter(|task| task.can_check)
-                .map(|task| DetailAction::CheckTask {
-                    quest: detail.quest.clone(),
-                    task: task.index,
-                }),
+            DetailRowKind::Task(index) => detail.tasks.get(index).and_then(|task| {
+                if task.can_submit {
+                    Some(DetailAction::SubmitTask {
+                        quest: detail.quest.clone(),
+                        task: task.index,
+                    })
+                } else if task.can_check {
+                    Some(DetailAction::CheckTask {
+                        quest: detail.quest.clone(),
+                        task: task.index,
+                    })
+                } else {
+                    None
+                }
+            }),
             DetailRowKind::Choice { option, .. } => Some(DetailAction::Choice {
                 quest: detail.quest.clone(),
                 choice: option,
@@ -897,6 +956,8 @@ pub fn detail_layout(detail: &QuestDetailView, panel: Rect, scroll: i32) -> Deta
         panel,
         header,
         close,
+        back,
+        forward,
         content: Rect::new(panel.x, content_top, panel.w, viewport_h),
         rows,
         hits,
@@ -1223,6 +1284,25 @@ impl CanvasViewport {
         ))
     }
 
+    /// Centre `rect` in the viewport at the current zoom, keeping the zoom.
+    pub fn center_on_rect(&mut self, rect: &Rect) -> Result<(), UiError> {
+        if self.view.w <= 0 || self.view.h <= 0 || self.zoom == 0 {
+            return Err(UiError::EmptyViewport);
+        }
+        let (cx, cy) = rect.center();
+        let half_w = i64::from(self.view.w)
+            .saturating_mul(100)
+            .saturating_div(i64::from(self.zoom) * 2);
+        let half_h = i64::from(self.view.h)
+            .saturating_mul(100)
+            .saturating_div(i64::from(self.zoom) * 2);
+        self.pan = (
+            i32::try_from(i64::from(cx).saturating_sub(half_w)).map_err(|_| UiError::Overflow)?,
+            i32::try_from(i64::from(cy).saturating_sub(half_h)).map_err(|_| UiError::Overflow)?,
+        );
+        Ok(())
+    }
+
     /// Centre and zoom so `bounds` fits inside the viewport.
     pub fn fit_to_bounds(&mut self, bounds: &Rect) -> Result<(), UiError> {
         if self.view.w <= 0 || self.view.h <= 0 {
@@ -1375,6 +1455,17 @@ pub enum UiIntent {
         /// The task index.
         task: u32,
     },
+    /// Hand in what the player carries of a consuming task.
+    SubmitTask {
+        /// The quest.
+        quest: QuestId,
+        /// The task index.
+        task: u32,
+    },
+    /// Navigate to the previous quest in history.
+    HistoryBack,
+    /// Navigate to the next quest in history.
+    HistoryForward,
     /// Ask the server to scan the inventory.
     RequestDetect {
         /// The quest, or every visible quest.
@@ -1424,6 +1515,13 @@ pub enum UiEffect {
         /// The task index.
         task: u32,
     },
+    /// Ask the server to hand in a consuming task.
+    Submit {
+        /// The quest.
+        quest: QuestId,
+        /// The task index.
+        task: u32,
+    },
     /// Ask the server to claim.
     Claim {
         /// The quest.
@@ -1459,6 +1557,12 @@ pub struct UiState {
     pub party: Option<PartyView>,
     /// The book panel.
     pub book: QuestBookView,
+    /// Quests visited in order, for Back/Forward.
+    pub history: Vec<QuestId>,
+    /// The entry in [`history`](Self::history) that is currently selected.
+    pub history_at: usize,
+    /// Set when a cross-chapter jump already centred a node, so the screen skips auto-fit.
+    pub pending_focus: bool,
 }
 
 impl UiState {
@@ -1472,6 +1576,9 @@ impl UiState {
             choices: BTreeMap::new(),
             party: None,
             book: QuestBookView::default(),
+            history: Vec::new(),
+            history_at: 0,
+            pending_focus: false,
         }
     }
 
@@ -1500,7 +1607,60 @@ impl UiState {
         position: Option<&Position>,
     ) -> Option<QuestDetailView> {
         let id = self.selected.as_ref()?;
-        QuestDetailView::build(book, progress, id, self.choices.get(id).copied(), position)
+        let mut detail =
+            QuestDetailView::build(book, progress, id, self.choices.get(id).copied(), position)?;
+        // History is screen state, not book data, so it is stamped on after projection.
+        detail.can_go_back = self.history_at > 0;
+        detail.can_go_forward = self.history_at + 1 < self.history.len();
+        Some(detail)
+    }
+
+    /// Record `id` as the newest history entry.
+    fn remember(&mut self, id: &QuestId) {
+        self.history.truncate(self.history_at + 1);
+        if self.history.last() == Some(id) {
+            self.history_at = self.history.len().saturating_sub(1);
+            return;
+        }
+        self.history.push(id.clone());
+        if self.history.len() > 64 {
+            self.history.remove(0);
+        }
+        self.history_at = self.history.len().saturating_sub(1);
+    }
+
+    /// Select `id`, switching chapters and centring the camera when it lives elsewhere.
+    fn go_to(
+        &mut self,
+        id: &QuestId,
+        book: &QuestBook,
+        progress: &Progress,
+        engine: &Engine,
+        record: bool,
+    ) -> Vec<UiEffect> {
+        let mut effects = Vec::new();
+        let Some(chapter) = book.chapter_of(id).map(|chapter| chapter.id.clone()) else {
+            return effects;
+        };
+        let changed = self.active_chapter.as_ref() != Some(&chapter);
+        if changed {
+            self.active_chapter = Some(chapter.clone());
+            effects.push(UiEffect::ChapterChanged(chapter));
+        }
+        self.selected = Some(id.clone());
+        effects.push(UiEffect::QuestSelected(Some(id.clone())));
+        if changed
+            && let Some(canvas) = self.canvas(book, progress, engine)
+            && let Some(node) = canvas.node(id)
+            && self.viewport.center_on_rect(&node.rect).is_ok()
+        {
+            self.pending_focus = true;
+            effects.push(UiEffect::ViewportChanged);
+        }
+        if record {
+            self.remember(id);
+        }
+        effects
     }
 
     /// Apply one intent, returning the effects to send onward.
@@ -1544,8 +1704,23 @@ impl UiState {
             }
             UiIntent::SelectQuest(id) => {
                 if book.quest(&id).is_some() {
-                    self.selected = Some(id.clone());
-                    effects.push(UiEffect::QuestSelected(Some(id)));
+                    effects.extend(self.go_to(&id, book, progress, engine, true));
+                }
+            }
+            UiIntent::HistoryBack => {
+                if self.history_at > 0 {
+                    self.history_at -= 1;
+                    if let Some(id) = self.history.get(self.history_at).cloned() {
+                        effects.extend(self.go_to(&id, book, progress, engine, false));
+                    }
+                }
+            }
+            UiIntent::HistoryForward => {
+                if self.history_at + 1 < self.history.len() {
+                    self.history_at += 1;
+                    if let Some(id) = self.history.get(self.history_at).cloned() {
+                        effects.extend(self.go_to(&id, book, progress, engine, false));
+                    }
                 }
             }
             UiIntent::ClearSelection => {
@@ -1580,6 +1755,9 @@ impl UiState {
             }
             UiIntent::ToggleCheckbox { quest, task } => {
                 effects.push(UiEffect::Check { quest, task });
+            }
+            UiIntent::SubmitTask { quest, task } => {
+                effects.push(UiEffect::Submit { quest, task });
             }
             UiIntent::RequestDetect { quest } => {
                 effects.push(UiEffect::Detect { quest });
@@ -2088,5 +2266,79 @@ mod tests {
                 choice: 1
             })
         );
+    }
+
+    #[test]
+    fn a_consuming_task_row_hands_in_and_the_header_shows_history_buttons() {
+        let id = qid("a");
+        let quest = Quest::new(id.clone(), "Hand in").task(Task::Retrieval {
+            items: vec![crate::model::ItemRequirement::new(
+                crate::id::ResourceId::new("minecraft:stone").unwrap(),
+                nz(3),
+            )],
+            consume: true,
+            ignore_nbt: true,
+            partial_match: true,
+            detect: false,
+        });
+        let book = Arc::new(
+            QuestBook::new([
+                Chapter::new(crate::id::ChapterId::new("one").unwrap(), "One").quest(quest),
+            ])
+            .unwrap(),
+        );
+        let mut progress = Progress::new();
+        progress.ensure(&book);
+        let panel = Rect::new(0, 0, 320, 400);
+        let mut detail = QuestDetailView::build(&book, &progress, &id, None, None).unwrap();
+        assert!(detail.can_submit);
+        detail.can_go_back = true;
+        detail.can_go_forward = true;
+        let layout = detail_layout(&detail, panel, 0);
+        assert!(
+            layout
+                .hits
+                .iter()
+                .any(|hit| matches!(hit.action, DetailAction::SubmitTask { .. }))
+        );
+        assert!(
+            layout
+                .hits
+                .iter()
+                .any(|hit| hit.action == DetailAction::Back)
+        );
+        assert!(
+            layout
+                .hits
+                .iter()
+                .any(|hit| hit.action == DetailAction::Forward)
+        );
+    }
+
+    #[test]
+    fn a_history_intent_selects_the_previous_quest_across_chapters() {
+        let first = Quest::new(qid("a"), "Alpha").task(Task::Checkbox { label: "a".into() });
+        let second = Quest::new(qid("b"), "Beta")
+            .task(Task::Checkbox { label: "b".into() })
+            .requires(qid("a"));
+        let book = Arc::new(
+            QuestBook::new([
+                Chapter::new(crate::id::ChapterId::new("one").unwrap(), "One").quest(first),
+                Chapter::new(crate::id::ChapterId::new("two").unwrap(), "Two").quest(second),
+            ])
+            .unwrap(),
+        );
+        let engine = Engine::new(book.clone());
+        let mut progress = Progress::new();
+        progress.ensure(&book);
+        let mut state = UiState::new(Rect::new(0, 0, 640, 480));
+        state.apply(UiIntent::OpenBook, &book, &progress, &engine);
+        state.apply(UiIntent::SelectQuest(qid("a")), &book, &progress, &engine);
+        state.apply(UiIntent::SelectQuest(qid("b")), &book, &progress, &engine);
+        assert!(state.detail(&book, &progress, None).unwrap().can_go_back);
+        state.apply(UiIntent::HistoryBack, &book, &progress, &engine);
+        assert_eq!(state.selected, Some(qid("a")));
+        state.apply(UiIntent::HistoryForward, &book, &progress, &engine);
+        assert_eq!(state.selected, Some(qid("b")));
     }
 }
