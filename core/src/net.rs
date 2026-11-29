@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::engine::{Progress, QuestStatus};
 use crate::id::{ChapterId, PlayerId, QuestId, ResourceId};
 use crate::model::{ItemStackSpec, QuestBook};
-use crate::party::{PartyInfo, RewardPolicy};
+use crate::party::{PartyInfo, PartyInviteInfo, RewardPolicy};
 use crate::ui::QuestDetailView;
 
 /// The largest message this protocol accepts.
@@ -410,6 +410,9 @@ pub enum ServerQuestPacket {
     PartyState {
         /// The party, or none.
         party: Option<PartyInfo>,
+        /// The invitations this player received, even while they are in no party.
+        #[serde(default)]
+        invites: Vec<PartyInviteInfo>,
     },
     /// A refused request.
     Error {

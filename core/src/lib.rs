@@ -46,7 +46,9 @@ pub use model::{
     BookError, Bounds3i, Chapter, ItemRequirement, ItemStackSpec, Quest, QuestBook, RepeatPolicy,
     RequirementLogic, Reward, Task, Visibility,
 };
-pub use party::{Party, PartyError, PartyId, PartyInfo, PartyManager, RewardPolicy};
+pub use party::{
+    Party, PartyError, PartyId, PartyInfo, PartyInviteInfo, PartyManager, RewardPolicy,
+};
 pub use storage::{
     LoadedProgress, PARTY_VERSION, STATE_VERSION, StorageError, decode, decode_parties, encode,
     encode_parties, load_parties, load_progress, read_file, save_parties, save_progress,

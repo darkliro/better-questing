@@ -12,7 +12,7 @@ use crate::engine::{Engine, Progress, QuestStatus};
 use crate::id::{PlayerId, QuestId};
 use crate::model::QuestBook;
 use crate::net::{PROTOCOL_VERSION, QuestSnapshotBook, ServerQuestPacket};
-use crate::party::PartyInfo;
+use crate::party::{PartyInfo, PartyInviteInfo};
 use crate::ui::{
     CanvasViewport, ChapterCanvasView, ChapterListView, PartyView, QuestDetailView, Rect, UiEffect,
     UiIntent, UiState,
@@ -57,6 +57,8 @@ pub struct ClientQuestState {
     pub party: Option<PartyInfo>,
     /// The party projection for the local player, when both are known.
     pub party_view: Option<PartyView>,
+    /// The invitations the local player received, whatever their party status.
+    pub party_invites: Vec<PartyInviteInfo>,
     /// The local player, when the client host can name it.
     pub viewer: Option<PlayerId>,
     /// The protocol and book id from `Welcome`.
@@ -84,6 +86,7 @@ impl ClientQuestState {
             statuses: BTreeMap::new(),
             party: None,
             party_view: None,
+            party_invites: Vec::new(),
             viewer: None,
             welcome: None,
             error: None,
@@ -166,8 +169,9 @@ impl ClientQuestState {
                 self.last_claim = Some(message);
                 self.revision = self.revision.wrapping_add(1);
             }
-            ServerQuestPacket::PartyState { party } => {
+            ServerQuestPacket::PartyState { party, invites } => {
                 self.party = party;
+                self.party_invites = invites;
                 self.rebuild_party_view();
                 self.revision = self.revision.wrapping_add(1);
             }

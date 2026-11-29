@@ -258,21 +258,44 @@ fn send_party(host: &mut dyn ServerHost, player: PlayerRef) {
     let Some(identity) = player_identity(host, player) else {
         return;
     };
+    let now = now_seconds(host, player);
     let online: BTreeSet<PlayerId> = host
         .players()
         .server_players()
         .into_iter()
         .filter_map(|other| player_identity(host, other))
         .collect();
-    let info = parties().lock().ok().and_then(|manager| {
-        let id = manager.party_of(&identity)?.id;
-        let mut info = manager.info(id)?;
-        for member in &mut info.members {
-            member.online = online.contains(&member.player);
-        }
-        Some(info)
-    });
-    send_server_packet(host, player, &ServerQuestPacket::PartyState { party: info });
+    let (info, invites) = parties()
+        .lock()
+        .map(|manager| {
+            let info = manager.party_of(&identity).and_then(|party| {
+                let mut info = manager.info(party.id)?;
+                for member in &mut info.members {
+                    member.online = online.contains(&member.player);
+                }
+                Some(info)
+            });
+            (info, manager.invites_of(&identity, now))
+        })
+        .unwrap_or_else(|_| (None, Vec::new()));
+    send_server_packet(
+        host,
+        player,
+        &ServerQuestPacket::PartyState {
+            party: info,
+            invites,
+        },
+    );
+}
+
+/// Push the party state to every online player.
+///
+/// A party action changes what at least two players see (the actor, the invitee, the members
+/// who gained or lost someone), so the server refreshes them all rather than only the actor.
+fn broadcast_party(host: &mut dyn ServerHost) {
+    for player in host.players().server_players() {
+        send_party(host, player);
+    }
 }
 
 fn handle_client_packet(host: &mut dyn ServerHost, player: PlayerRef, packet: ClientQuestPacket) {
@@ -1190,6 +1213,8 @@ fn run_user(
             let lines = handle_party(host, &identity, &action, now)
                 .map_err(|error| Box::new(Text::literal(party_error(&error))))?;
             save_parties(host);
+            // Every action changes someone else's party panel too.
+            broadcast_party(host);
             send_lines(host, player, lines)
         }
     }

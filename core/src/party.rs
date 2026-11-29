@@ -150,6 +150,21 @@ pub struct PartyInfo {
     pub completed: Vec<QuestId>,
 }
 
+/// One invitation a player received, as the party screen lists it.
+///
+/// It carries the party's identity rather than the full [`PartyInfo`]: an invitee is not a
+/// member, so most of the party's state is none of their business until they join.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartyInviteInfo {
+    /// The inviting party.
+    pub party: PartyId,
+    /// Its display name, when it has one.
+    pub name: Option<String>,
+    /// Who leads it.
+    pub leader: PlayerId,
+}
+
 /// Why a party action was refused.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -508,6 +523,19 @@ impl PartyManager {
         self.parties
             .keys()
             .filter_map(|id| self.info(*id))
+            .collect()
+    }
+
+    /// The invitations `player` received that have not expired at `now`, in id order.
+    pub fn invites_of(&self, player: &PlayerId, now: u64) -> Vec<PartyInviteInfo> {
+        self.parties
+            .values()
+            .filter(|party| party.is_invited(player, now))
+            .map(|party| PartyInviteInfo {
+                party: party.id,
+                name: party.name.clone(),
+                leader: party.leader.clone(),
+            })
             .collect()
     }
 
