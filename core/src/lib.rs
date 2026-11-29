@@ -20,6 +20,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod client;
 pub mod commands;
 pub mod engine;
 pub mod graph;
@@ -31,6 +32,7 @@ pub mod party;
 pub mod storage;
 pub mod ui;
 
+pub use client::{ChapterCounters, ClientQuestState};
 pub use engine::{
     ClaimHost, ClaimOutcome, Engine, EngineError, Position, Progress, QuestEvent, QuestProgress,
     QuestStatus, TaskProgress, substitute_command, task_percent, task_progress, task_satisfied,

@@ -27,12 +27,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use mod_api::{
-    AttachmentCodec, AttachmentDescriptor, AttachmentError, AttachmentKey, Command,
-    CommandArgumentValue, CommandInvocation, Compound, Flow, Holder, Hooks, Identifier,
-    ItemCraftedEvent, ItemPickedUpPostEvent, ItemStack, LivingDeathEvent, PackType,
+    AttachmentCodec, AttachmentDescriptor, AttachmentError, AttachmentKey, ClientHost,
+    ClientLevelLoadEvent, ClientTickPostEvent, Command, CommandArgumentValue, CommandInvocation,
+    Compound, Flow, HandlerThread, Holder, Hooks, HostSide, IPayloadContext, IPayloadHandler,
+    Identifier, InteractionResult, ItemCraftedEvent, ItemPickedUpPostEvent, ItemStack,
+    KeyRegistration, LivingDeathEvent, PackType, PayloadBytes, PayloadDeclaration, PayloadDelivery,
+    PayloadDirection, PayloadHandleError, PayloadId, PayloadProtocol, PickupXpEvent,
     PlayerAdvancementDoneEvent, PlayerChangedDimensionEvent, PlayerDestroyedBlockEvent,
-    PlayerInventoryChangedEvent, PlayerLoggedInEvent, PlayerRef, PickupXpEvent,
-    RegisterCommandsEvent, ServerHost, ServerTickEvent, Tag, Text,
+    PlayerInventoryChangedEvent, PlayerLoggedInEvent, PlayerRef, RegisterCommandsEvent,
+    RightClickItemEvent, ServerHost, ServerTickEvent, Tag, Text,
 };
 
 use crate::commands::{self, AdminCommand, Command as CoreCommand, UserCommand};
@@ -43,7 +46,7 @@ use crate::engine::{
 use crate::id::{PlayerId, QuestId, ResourceId};
 use crate::import;
 use crate::model::{ItemRequirement, ItemStackSpec, QuestBook, Reward, Task};
-use crate::net::PartyAction;
+use crate::net::{self, ClientQuestPacket, PartyAction, ServerQuestPacket};
 use crate::party::{PartyError, PartyId, PartyManager, RewardPolicy};
 use crate::storage;
 use crate::ui::QuestBookView;
@@ -62,8 +65,20 @@ const BOOK_RESOURCE: &str = crate::BOOK_RESOURCE;
 const BOOK_FILE: &str = "better_questing/DefaultQuests.json";
 const PARTY_FILE: &str = "better_questing/parties.json";
 
+/// The quest-book channel the client sends actions on.
+pub const C2S_CHANNEL: &str = "better_questing:c2s";
+/// The quest-book channel the server sends snapshots and deltas on.
+pub const S2C_CHANNEL: &str = "better_questing:s2c";
+/// The default key that opens the book (rebindable in Sunrise's Controls).
+pub const OPEN_BOOK_KEY: &str = "key.keyboard.b";
+/// The item that opens the book on a right click, until a real Quest Book item is registered.
+pub const BOOK_ITEM: &str = "minecraft:book";
+
 /// The book loaded at the last command-tree rebuild (`/reload` included).
 static BOOK: RwLock<Option<Arc<QuestBook>>> = RwLock::new(None);
+
+/// Players whose cached snapshot is stale after a server mutation.
+static DIRTY: OnceLock<Mutex<BTreeSet<PlayerId>>> = OnceLock::new();
 
 /// The live attachment key, issued once during registration.
 static PROGRESS_KEY: RwLock<Option<AttachmentKey<Progress>>> = RwLock::new(None);
@@ -86,8 +101,274 @@ fn progress_key() -> Option<AttachmentKey<Progress>> {
     PROGRESS_KEY.read().ok().and_then(|key| key.clone())
 }
 
+fn dirty() -> &'static Mutex<BTreeSet<PlayerId>> {
+    DIRTY.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+fn mark_dirty(host: &mut dyn ServerHost, player: PlayerRef) {
+    let Some(identity) = player_identity(host, player) else {
+        return;
+    };
+    if let Ok(mut set) = dirty().lock() {
+        set.insert(identity);
+    }
+}
+
+fn mark_all_dirty(host: &mut dyn ServerHost) {
+    for player in host.players().server_players() {
+        mark_dirty(host, player);
+    }
+}
+
 fn parties() -> &'static Mutex<PartyManager> {
     PARTIES.get_or_init(|| Mutex::new(PartyManager::new()))
+}
+
+fn c2s_id() -> PayloadId {
+    PayloadId(C2S_CHANNEL.to_owned())
+}
+
+fn s2c_id() -> PayloadId {
+    PayloadId(S2C_CHANNEL.to_owned())
+}
+
+fn payload_declaration(id: PayloadId, direction: PayloadDirection) -> PayloadDeclaration {
+    PayloadDeclaration::new(
+        id,
+        format!("{}", net::PROTOCOL_VERSION),
+        PayloadProtocol::Play,
+        direction,
+        true,
+        HandlerThread::Main,
+        PayloadDelivery::Reliable,
+    )
+}
+
+/// The server receives one client action and answers with a fresh snapshot.
+struct ServerPackets;
+
+impl IPayloadHandler for ServerPackets {
+    fn handle(
+        &self,
+        payload: PayloadBytes,
+        context: &mut dyn IPayloadContext,
+    ) -> Result<(), PayloadHandleError> {
+        let packet = net::decode_client_packet(&payload.0)
+            .map_err(|error| PayloadHandleError::Failed(error.to_string()))?;
+        let player = context
+            .player()
+            .map_err(|_| PayloadHandleError::Failed("no player on the payload".to_owned()))?;
+        let host = context.server_host().map_err(|_| {
+            PayloadHandleError::Failed("the server host is not available here".to_owned())
+        })?;
+        handle_client_packet(host, player, packet);
+        Ok(())
+    }
+}
+
+/// The client caches every server packet; the screen reads the cache on the next tick.
+struct ClientPackets;
+
+impl IPayloadHandler for ClientPackets {
+    fn handle(
+        &self,
+        payload: PayloadBytes,
+        _context: &mut dyn IPayloadContext,
+    ) -> Result<(), PayloadHandleError> {
+        let packet = net::decode_server_packet(&payload.0)
+            .map_err(|error| PayloadHandleError::Failed(error.to_string()))?;
+        crate::native::screen::receive(packet);
+        Ok(())
+    }
+}
+
+fn install_payloads(registrar: &mut dyn mod_api::Registrar) {
+    registrar.add_payload(
+        payload_declaration(c2s_id(), PayloadDirection::ToServer),
+        Some(std::sync::Arc::new(ServerPackets)),
+        None,
+    );
+    registrar.add_payload(
+        payload_declaration(s2c_id(), PayloadDirection::ToClient),
+        None,
+        Some(std::sync::Arc::new(ClientPackets)),
+    );
+}
+
+fn send_server_packet(host: &mut dyn ServerHost, player: PlayerRef, packet: &ServerQuestPacket) {
+    let Ok(bytes) = net::encode_server_packet(packet) else {
+        return;
+    };
+    let _ = player.send_payload(host, &s2c_id(), PayloadBytes(bytes));
+}
+
+pub(crate) fn send_client_packet(host: &mut dyn ClientHost, packet: &ClientQuestPacket) {
+    if !host.has_channel(&c2s_id()) {
+        return;
+    }
+    let Ok(bytes) = net::encode_client_packet(packet) else {
+        return;
+    };
+    let _ = host.send_payload_to_server(&c2s_id(), PayloadBytes(bytes));
+}
+
+fn send_error(host: &mut dyn ServerHost, player: PlayerRef, code: &str, message: &str) {
+    send_server_packet(
+        host,
+        player,
+        &ServerQuestPacket::Error {
+            code: code.to_owned(),
+            message: message.to_owned(),
+        },
+    );
+}
+
+fn send_snapshot(host: &mut dyn ServerHost, player: PlayerRef) {
+    let Some(book) = book() else {
+        send_error(
+            host,
+            player,
+            "no-book",
+            "the quest book is not loaded on the server",
+        );
+        return;
+    };
+    let Some(progress) = load_progress(host, player) else {
+        send_error(
+            host,
+            player,
+            "no-progress",
+            "the player progress is unavailable",
+        );
+        return;
+    };
+    let snapshot = net::QuestSnapshotBook::build(BOOK_ID, &book, &progress);
+    let statuses = net::QuestSnapshotBook::statuses(&book, &progress);
+    let packet = ServerQuestPacket::Snapshot {
+        snapshot,
+        statuses,
+        book: Some((*book).clone()),
+        progress: Some(progress),
+    };
+    send_server_packet(host, player, &packet);
+}
+
+fn send_party(host: &mut dyn ServerHost, player: PlayerRef) {
+    let Some(identity) = player_identity(host, player) else {
+        return;
+    };
+    let online: BTreeSet<PlayerId> = host
+        .players()
+        .server_players()
+        .into_iter()
+        .filter_map(|other| player_identity(host, other))
+        .collect();
+    let info = parties().lock().ok().and_then(|manager| {
+        let id = manager.party_of(&identity)?.id;
+        let mut info = manager.info(id)?;
+        for member in &mut info.members {
+            member.online = online.contains(&member.player);
+        }
+        Some(info)
+    });
+    send_server_packet(host, player, &ServerQuestPacket::PartyState { party: info });
+}
+
+fn handle_client_packet(host: &mut dyn ServerHost, player: PlayerRef, packet: ClientQuestPacket) {
+    match packet {
+        ClientQuestPacket::Hello { .. } => {
+            send_server_packet(
+                host,
+                player,
+                &ServerQuestPacket::Welcome {
+                    protocol: net::PROTOCOL_VERSION,
+                    book_id: BOOK_ID.to_owned(),
+                },
+            );
+            send_party(host, player);
+            send_snapshot(host, player);
+        }
+        ClientQuestPacket::RequestSnapshot => {
+            send_party(host, player);
+            send_snapshot(host, player);
+        }
+        ClientQuestPacket::Detect { quest } => {
+            user_action(host, player, UserCommand::Detect { quest });
+        }
+        ClientQuestPacket::Check { quest, task } => {
+            user_action(
+                host,
+                player,
+                UserCommand::Check {
+                    quest,
+                    task: Some(task),
+                },
+            );
+        }
+        ClientQuestPacket::Claim { quest, choice } => {
+            user_action(
+                host,
+                player,
+                UserCommand::Claim {
+                    quest,
+                    choice: choice.map(|choice| choice as usize),
+                },
+            );
+        }
+        ClientQuestPacket::ClaimAll => user_action(host, player, UserCommand::ClaimAll),
+        ClientQuestPacket::Party(action) => user_action(host, player, UserCommand::Party(action)),
+    }
+}
+
+fn user_action(host: &mut dyn ServerHost, player: PlayerRef, command: UserCommand) {
+    let accepted = run_user(host, player, CoreCommand::User(command)).is_ok();
+    if accepted {
+        send_party(host, player);
+        send_snapshot(host, player);
+    } else {
+        send_error(
+            host,
+            player,
+            "refused",
+            "the server refused the quest action",
+        );
+    }
+}
+
+fn flush_dirty(host: &mut dyn ServerHost) {
+    if dirty().lock().map_or(true, |set| set.is_empty()) {
+        return;
+    }
+    let pending = dirty().lock().map(|set| set.clone()).unwrap_or_default();
+    for player in host.players().server_players() {
+        let Some(identity) = player_identity(host, player) else {
+            continue;
+        };
+        if pending.contains(&identity) {
+            send_snapshot(host, player);
+            send_party(host, player);
+            if let Ok(mut set) = dirty().lock() {
+                set.remove(&identity);
+            }
+        }
+    }
+}
+
+fn open_quest_screen(host: &mut dyn ClientHost) -> bool {
+    if host.mod_screen() == Some(MOD_ID) {
+        host.mod_screen_close(MOD_ID);
+        false
+    } else {
+        crate::native::screen::open(host);
+        true
+    }
+}
+
+fn stack_is_book(host: &dyn ClientHost, stack: &ItemStack) -> bool {
+    let Ok(id) = Identifier::parse(BOOK_ITEM) else {
+        return false;
+    };
+    host.item_key(&id) == Some(stack.item())
 }
 
 fn seen_meetings() -> &'static Mutex<BTreeSet<MeetingKey>> {
@@ -136,6 +417,12 @@ impl Hooks for BetterQuesting {
             }
             Err(error) => eprintln!("{MOD_ID}: attachment registration refused: {error:?}"),
         }
+        install_payloads(registrar);
+        registrar.register_key_mapping(
+            KeyRegistration::new("open_book", OPEN_BOOK_KEY)
+                .label("key.better_questing.open_book")
+                .category("key.categories.misc"),
+        );
     }
 
     fn register_commands(&self, host: &mut dyn ServerHost, event: &mut RegisterCommandsEvent<'_>) {
@@ -200,6 +487,16 @@ impl Hooks for BetterQuesting {
                 book.order().len()
             )),
         );
+        send_server_packet(
+            host,
+            player,
+            &ServerQuestPacket::Welcome {
+                protocol: net::PROTOCOL_VERSION,
+                book_id: BOOK_ID.to_owned(),
+            },
+        );
+        send_snapshot(host, player);
+        send_party(host, player);
     }
 
     fn item_picked_up_post(
@@ -370,14 +667,7 @@ impl Hooks for BetterQuesting {
         let player = host.players().acting_player()?;
         let uuid = player.uuid();
         if let Ok(entity) = ResourceId::new(event.kind) {
-            observe(
-                host,
-                uuid,
-                QuestEvent::InteractEntity {
-                    entity,
-                    count: 1,
-                },
-            );
+            observe(host, uuid, QuestEvent::InteractEntity { entity, count: 1 });
         }
         if let Some(stack) = event.stack
             && let Some(item) = stack_resource(host, stack)
@@ -424,6 +714,32 @@ impl Hooks for BetterQuesting {
                 tell_claim(host, player, &outcome);
             }
         }
+        flush_dirty(host);
+    }
+
+    fn client_level_load(&self, host: &mut dyn ClientHost, _: &mut ClientLevelLoadEvent<'_>) {
+        crate::native::screen::request_snapshot(host);
+    }
+
+    fn client_tick_post(&self, host: &mut dyn ClientHost, _: &mut ClientTickPostEvent) {
+        if let Ok(mapping) = host.mod_key_mapping(MOD_ID, "open_book")
+            && mapping.consume_click(host).unwrap_or(false)
+        {
+            let _ = open_quest_screen(host);
+        }
+        crate::native::screen::on_tick(host);
+    }
+
+    fn right_click_item(&self, host: HostSide<'_>, event: &mut RightClickItemEvent<'_>) -> Flow {
+        let HostSide::Client(host) = host else {
+            return Flow::Continue;
+        };
+        if !stack_is_book(host, event.click.stack) {
+            return Flow::Continue;
+        }
+        let _ = open_quest_screen(host);
+        *event.cancellation_result = InteractionResult::Success;
+        Flow::Cancel
     }
 }
 
@@ -489,7 +805,10 @@ fn load_parties(host: &mut dyn ServerHost) {
                 *slot = manager;
             }
         }
-        Err(error) => eprintln!("{MOD_ID}: parties not loaded from {}: {error}", path.display()),
+        Err(error) => eprintln!(
+            "{MOD_ID}: parties not loaded from {}: {error}",
+            path.display()
+        ),
     }
 }
 
@@ -767,7 +1086,10 @@ fn run_user(
             let mut lines = Vec::new();
             for (quest, outcome) in &outcomes {
                 run_claim_commands(host, outcome);
-                lines.push(format!("claimed {quest}: {} stack(s)", outcome.granted.len()));
+                lines.push(format!(
+                    "claimed {quest}: {} stack(s)",
+                    outcome.granted.len()
+                ));
             }
             send_lines(host, player, lines)
         }
@@ -1002,6 +1324,7 @@ fn run_admin(
                 let _ = player.tell(host, Text::literal(line.clone()));
             }
             println!("{MOD_ID}: {line}");
+            mark_all_dirty(host);
             Ok(1)
         }
         AdminCommand::Complete { player, quest } => {
@@ -1106,12 +1429,13 @@ fn run_admin(
                 let _ = player.tell(host, Text::literal(report.clone()));
             }
             println!("{MOD_ID}: {report}");
+            mark_all_dirty(host);
             Ok(1)
         }
         AdminCommand::PartyList => {
-            let manager = parties().lock().map_err(|_| {
-                Box::new(Text::literal("the party list is unavailable"))
-            })?;
+            let manager = parties()
+                .lock()
+                .map_err(|_| Box::new(Text::literal("the party list is unavailable")))?;
             let lines: Vec<String> = manager
                 .list()
                 .into_iter()
@@ -1139,8 +1463,10 @@ fn run_admin(
             let lines = match book() {
                 Some(book) => {
                     let tasks: usize = book.quests_in_order().map(|quest| quest.tasks.len()).sum();
-                    let rewards: usize =
-                        book.quests_in_order().map(|quest| quest.rewards.len()).sum();
+                    let rewards: usize = book
+                        .quests_in_order()
+                        .map(|quest| quest.rewards.len())
+                        .sum();
                     vec![
                         format!("chapters: {}", book.chapters().len()),
                         format!("quests: {}", book.len()),
@@ -1164,8 +1490,7 @@ fn run_admin(
 
 /// Join a server-provided relative path to the world folder, refusing escapes.
 fn safe_join(dir: &Path, relative: &str) -> Result<PathBuf, Box<Text>> {
-    commands::safe_relative(relative)
-        .map_err(|_| Box::new(Text::literal("unsafe path")))?;
+    commands::safe_relative(relative).map_err(|_| Box::new(Text::literal("unsafe path")))?;
     let joined = dir.join(relative);
     let normalized = joined
         .components()
@@ -1221,6 +1546,7 @@ fn save_progress(host: &mut dyn ServerHost, player: PlayerRef, progress: Progres
     if let Some(key) = progress_key() {
         let _ = key.set(host, Holder::Player(player.uuid()), progress);
     }
+    mark_dirty(host, player);
 }
 
 fn now_seconds(host: &mut dyn ServerHost, player: PlayerRef) -> u64 {
@@ -1407,22 +1733,25 @@ fn scan_meetings(
         return;
     }
     let radius = radius.min(32) as f64;
-    let min = [position[0] - radius, position[1] - radius, position[2] - radius];
-    let max = [position[0] + radius, position[1] + radius, position[2] + radius];
+    let min = [
+        position[0] - radius,
+        position[1] - radius,
+        position[2] - radius,
+    ];
+    let max = [
+        position[0] + radius,
+        position[1] + radius,
+        position[2] + radius,
+    ];
     let mut found: Vec<(u32, String, f64)> = Vec::new();
-    let _ = level.visit_entities_in(
-        host,
-        min,
-        max,
-        &mut |entity| {
-            if let Some(kind) = entity.kind(host).and_then(|kind| kind.id(host))
-                && let Some(distance) = entity.distance_to_sqr(host, position)
-            {
-                found.push((entity.id(), kind.as_str().to_owned(), distance));
-            }
-            std::ops::ControlFlow::Continue(())
-        },
-    );
+    let _ = level.visit_entities_in(host, min, max, &mut |entity| {
+        if let Some(kind) = entity.kind(host).and_then(|kind| kind.id(host))
+            && let Some(distance) = entity.distance_to_sqr(host, position)
+        {
+            found.push((entity.id(), kind.as_str().to_owned(), distance));
+        }
+        std::ops::ControlFlow::Continue(())
+    });
     if found.is_empty() {
         return;
     }
@@ -1434,12 +1763,7 @@ fn scan_meetings(
     };
     for quest in engine.book().quests_in_order() {
         for (index, task) in quest.tasks.iter().enumerate() {
-            let Task::Meeting {
-                entity,
-                radius,
-                ..
-            } = task
-            else {
+            let Task::Meeting { entity, radius, .. } = task else {
                 continue;
             };
             let limit = f64::from(*radius).powi(2);
@@ -1655,11 +1979,7 @@ impl ClaimHost for InventoryClaim<'_> {
         Ok(())
     }
 
-    fn resolve_loot(
-        &self,
-        _table: &ResourceId,
-        _rolls: NonZeroU32,
-    ) -> Option<Vec<ItemStackSpec>> {
+    fn resolve_loot(&self, _table: &ResourceId, _rolls: NonZeroU32) -> Option<Vec<ItemStackSpec>> {
         // TODO(sunrise-sdk): no loot-table resolver is exposed yet. The core
         // refuses the claim with `UnresolvedLoot` rather than paying nothing.
         None
@@ -1746,17 +2066,6 @@ impl ClaimHost for InventoryReader<'_> {
     }
 }
 
-/// The interactive-screen boundary.
-///
-/// `crate::ui::UiState` already computes every value a screen paints. This
-/// module keeps the isolation explicit: `QuestScreen` is a thin mount seam for
-/// when sunrise-org/sunrise#5437 and #1173 land. See `docs/UI_INTEGRATION.md`.
-pub mod screen {
-    use crate::ui::UiState;
-
-    /// A screen host a future adapter can drive from `screen_init_post`.
-    pub trait QuestScreen {
-        /// The pure UI state the screen is driven by.
-        fn state(&self) -> &UiState;
-    }
-}
+/// The interactive screen: a thin renderer over `crate::client::ClientQuestState`.
+#[path = "screen.rs"]
+pub mod screen;

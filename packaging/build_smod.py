@@ -28,6 +28,7 @@ MOD = ROOT / "mod"
 DIST = ROOT / "dist"
 
 MODULES = [
+    "client.rs",
     "id.rs",
     "graph.rs",
     "model.rs",
@@ -110,6 +111,7 @@ def assemble(manifest: dict, staging: Path) -> None:
     lib = without_tests((CORE / "lib.rs").read_text(), "lib.rs")
     (staging / "src" / "lib.rs").write_text(lib + "\npub mod native;\npub use native::hooks;\n")
     shutil.copy2(MOD / "native.rs", staging / "src" / "native.rs")
+    shutil.copy2(MOD / "screen.rs", staging / "src" / "screen.rs")
 
     shutil.copy2(MOD / "sunrise-mod.toml", staging / "sunrise-mod.toml")
     shutil.copy2(MOD / "Cargo.toml", staging / "Cargo.toml")
@@ -138,7 +140,13 @@ def validate_tree(staging: Path) -> list[Path]:
         if relative in seen:
             fail(f"duplicate package path {relative}")
         seen.add(relative)
-    required = {"sunrise-mod.toml", "Cargo.toml", "src/lib.rs", "src/native.rs"}
+    required = {
+        "sunrise-mod.toml",
+        "Cargo.toml",
+        "src/lib.rs",
+        "src/native.rs",
+        "src/screen.rs",
+    }
     missing = required - seen
     if missing:
         fail(f"package misses {sorted(missing)}")

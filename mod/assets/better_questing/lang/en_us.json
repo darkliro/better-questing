@@ -18,5 +18,6 @@
   "gui.better_questing.check": "Check",
   "gui.better_questing.locked": "Locked",
   "gui.better_questing.complete": "Complete",
-  "gui.better_questing.claimed": "Claimed"
+  "gui.better_questing.claimed": "Claimed",
+  "key.better_questing.open_book": "Open Quest Book"
 }

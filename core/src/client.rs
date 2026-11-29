@@ -1,0 +1,503 @@
+//! The client-side quest-book cache: the last server snapshot plus the local [`UiState`].
+//!
+//! A native client keeps no quest logic. It receives [`ServerQuestPacket`] values, hands them to
+//! this cache, and asks the cache to apply [`UiIntent`] values from the screen. Every transition
+//! (chapter selection, search, filter, counters) is computed here, on the same `QuestBook`,
+//! `Progress` and `Engine` the server runs, so the renderer only paints the result.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use crate::engine::{Engine, Progress, QuestStatus};
+use crate::id::{PlayerId, QuestId};
+use crate::model::QuestBook;
+use crate::net::{PROTOCOL_VERSION, QuestSnapshotBook, ServerQuestPacket};
+use crate::party::PartyInfo;
+use crate::ui::{ChapterListView, PartyView, Rect, UiEffect, UiIntent, UiState};
+
+/// The counters the screen shows for the active chapter.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChapterCounters {
+    /// How many chapters the snapshot has.
+    pub chapters: usize,
+    /// How many quests the snapshot has.
+    pub quests: usize,
+    /// How many quests the active chapter has.
+    pub chapter_quests: usize,
+    /// How many of them the search filter keeps.
+    pub visible: usize,
+}
+
+impl ChapterCounters {
+    /// Whether the search filter hides any quest of the chapter.
+    pub const fn filtered(&self) -> bool {
+        self.visible != self.chapter_quests
+    }
+}
+
+/// The client's last snapshot and the local screen state.
+pub struct ClientQuestState {
+    /// The local chapter, selection, search and filter state.
+    pub ui: UiState,
+    /// The validated book the server sent.
+    pub book: Option<Arc<QuestBook>>,
+    /// The player's progress from the same snapshot.
+    pub progress: Option<Progress>,
+    /// The engine built over `book`, kept for visibility and canvas projection.
+    pub engine: Option<Engine>,
+    /// The last projected snapshot, kept for chapter counts and the render cache.
+    pub snapshot: Option<QuestSnapshotBook>,
+    /// The last status map, updated by `ProgressDelta`.
+    pub statuses: BTreeMap<QuestId, QuestStatus>,
+    /// The last party state the server sent.
+    pub party: Option<PartyInfo>,
+    /// The party projection for the local player, when both are known.
+    pub party_view: Option<PartyView>,
+    /// The local player, when the client host can name it.
+    pub viewer: Option<PlayerId>,
+    /// The protocol and book id from `Welcome`.
+    pub welcome: Option<(u16, String)>,
+    /// The last refusal the server sent.
+    pub error: Option<(String, String)>,
+    /// The last claim summary the server sent.
+    pub last_claim: Option<String>,
+    /// Bumped on every received snapshot or delta so a renderer knows to rebuild rows.
+    pub revision: u64,
+}
+
+/// The filter choices the screen's cycle button shows.
+pub const FILTER_LABELS: [&str; 3] = ["All", "Available", "Completed"];
+
+impl ClientQuestState {
+    /// An empty cache whose viewport covers `view`.
+    pub fn new(view: Rect) -> Self {
+        Self {
+            ui: UiState::new(view),
+            book: None,
+            progress: None,
+            engine: None,
+            snapshot: None,
+            statuses: BTreeMap::new(),
+            party: None,
+            party_view: None,
+            viewer: None,
+            welcome: None,
+            error: None,
+            last_claim: None,
+            revision: 0,
+        }
+    }
+
+    /// Whether a `Snapshot` has arrived and the screen can show chapters.
+    pub fn synced(&self) -> bool {
+        self.book.is_some() && self.progress.is_some() && self.engine.is_some()
+    }
+
+    /// The local player identity, used to project the party panel.
+    pub fn set_viewer(&mut self, viewer: PlayerId) {
+        self.viewer = Some(viewer);
+        self.rebuild_party_view();
+    }
+
+    /// Apply one server packet, updating the cache. Returns the requests the client should send
+    /// next (none today: the server answers `Hello` and every action with a fresh snapshot).
+    pub fn receive(&mut self, packet: ServerQuestPacket) -> Vec<UiEffect> {
+        match packet {
+            ServerQuestPacket::Welcome { protocol, book_id } => {
+                self.welcome = Some((protocol, book_id));
+                if protocol != PROTOCOL_VERSION {
+                    self.error = Some((
+                        "unsupported-version".to_owned(),
+                        format!(
+                            "the server speaks protocol {protocol}, this client {PROTOCOL_VERSION}"
+                        ),
+                    ));
+                }
+            }
+            ServerQuestPacket::Snapshot {
+                snapshot,
+                statuses,
+                book,
+                progress,
+            } => {
+                self.snapshot = Some(snapshot);
+                self.statuses = statuses;
+                if let (Some(book), Some(mut progress)) = (book, progress) {
+                    progress.ensure(&book);
+                    let book = Arc::new(book);
+                    let engine = Engine::new(book.clone());
+                    self.book = Some(book);
+                    self.progress = Some(progress);
+                    self.engine = Some(engine);
+                    let keep =
+                        self.ui.active_chapter.clone().filter(|id| {
+                            self.book.as_ref().is_some_and(|b| b.chapter(id).is_some())
+                        });
+                    self.refresh_ui();
+                    self.ui.active_chapter = keep.or_else(|| {
+                        self.ui
+                            .book
+                            .chapters
+                            .first()
+                            .map(|chapter| chapter.id.clone())
+                    });
+                    self.revision = self.revision.wrapping_add(1);
+                }
+            }
+            ServerQuestPacket::ProgressDelta {
+                quest,
+                status,
+                tasks: _,
+            } => {
+                self.statuses.insert(quest.clone(), status);
+                if let Some(progress) = self.progress.as_mut()
+                    && let Some(entry) = progress.get_mut(&quest)
+                {
+                    entry.status = status;
+                }
+                self.refresh_ui();
+                self.revision = self.revision.wrapping_add(1);
+            }
+            ServerQuestPacket::ClaimResult { message, .. } => {
+                self.last_claim = Some(message);
+                self.revision = self.revision.wrapping_add(1);
+            }
+            ServerQuestPacket::PartyState { party } => {
+                self.party = party;
+                self.rebuild_party_view();
+                self.revision = self.revision.wrapping_add(1);
+            }
+            ServerQuestPacket::Error { code, message } => {
+                self.error = Some((code, message));
+            }
+        }
+        Vec::new()
+    }
+
+    /// Apply one screen intent. Before the first snapshot only search, close and snapshot
+    /// requests are meaningful; everything else is ignored until the book arrives.
+    pub fn apply(&mut self, intent: UiIntent) -> Vec<UiEffect> {
+        if self.synced() {
+            let Self {
+                ui,
+                book,
+                progress,
+                engine,
+                ..
+            } = self;
+            if let (Some(book), Some(progress), Some(engine)) =
+                (book.as_ref(), progress.as_ref(), engine.as_ref())
+            {
+                return ui.apply(intent, book, progress, engine);
+            }
+        }
+        match intent {
+            UiIntent::OpenBook | UiIntent::RequestSnapshot => {
+                vec![UiEffect::SnapshotRequested]
+            }
+            UiIntent::Close => {
+                self.ui.selected = None;
+                Vec::new()
+            }
+            UiIntent::Search(text) => {
+                self.ui.filter.text = text.clone();
+                vec![UiEffect::SearchChanged(text)]
+            }
+            UiIntent::ToggleStatus(status) => {
+                if !self.ui.filter.statuses.insert(status) {
+                    self.ui.filter.statuses.remove(&status);
+                }
+                vec![UiEffect::SearchChanged(self.ui.filter.text.clone())]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The index of the active filter preset.
+    pub fn filter_index(&self) -> usize {
+        let statuses = &self.ui.filter.statuses;
+        if statuses.is_empty() {
+            0
+        } else if statuses.contains(&crate::ui::QuestVisualState::Completed)
+            || statuses.contains(&crate::ui::QuestVisualState::Claimable)
+        {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// Select filter preset `index`: All, Available or Completed.
+    pub fn set_filter(&mut self, index: usize) -> Vec<UiEffect> {
+        use crate::ui::QuestVisualState;
+        let mut statuses = BTreeSet::new();
+        match index {
+            1 => {
+                statuses.insert(QuestVisualState::Unlocked);
+                statuses.insert(QuestVisualState::InProgress);
+                statuses.insert(QuestVisualState::Repeatable);
+            }
+            2 => {
+                statuses.insert(QuestVisualState::Claimable);
+                statuses.insert(QuestVisualState::Completed);
+            }
+            _ => {}
+        }
+        self.ui.filter.statuses = statuses;
+        vec![UiEffect::SearchChanged(self.ui.filter.text.clone())]
+    }
+
+    /// Replace the search text.
+    pub fn set_search(&mut self, text: impl Into<String>) -> Vec<UiEffect> {
+        self.apply(UiIntent::Search(text.into()))
+    }
+
+    /// The chapter rows the sidebar paints.
+    pub fn chapters(&self) -> &[ChapterListView] {
+        &self.ui.book.chapters
+    }
+
+    /// One row label per chapter, with its done and total counts.
+    pub fn chapter_labels(&self) -> Vec<String> {
+        self.chapters()
+            .iter()
+            .map(|chapter| {
+                if chapter.claimable > 0 {
+                    format!(
+                        "{}  {}/{}  (+{})",
+                        chapter.title, chapter.done, chapter.total, chapter.claimable
+                    )
+                } else {
+                    format!("{}  {}/{}", chapter.title, chapter.done, chapter.total)
+                }
+            })
+            .collect()
+    }
+
+    /// The index of the active chapter in the sidebar.
+    pub fn active_chapter_index(&self) -> Option<usize> {
+        let active = self.ui.active_chapter.as_ref()?;
+        self.chapters()
+            .iter()
+            .position(|chapter| &chapter.id == active)
+    }
+
+    /// Select the chapter at sidebar row `index`.
+    pub fn select_chapter(&mut self, index: usize) -> Vec<UiEffect> {
+        let Some(id) = self.chapters().get(index).map(|chapter| chapter.id.clone()) else {
+            return Vec::new();
+        };
+        self.apply(UiIntent::SelectChapter(id))
+    }
+
+    /// The counters of the active chapter under the current search filter.
+    pub fn counters(&self) -> ChapterCounters {
+        let mut counters = ChapterCounters {
+            chapters: self.chapters().len(),
+            quests: self.statuses.len(),
+            ..ChapterCounters::default()
+        };
+        let (Some(book), Some(progress), Some(engine)) = (
+            self.book.as_ref(),
+            self.progress.as_ref(),
+            self.engine.as_ref(),
+        ) else {
+            return counters;
+        };
+        let Some(canvas) = self.ui.canvas(book, progress, engine) else {
+            return counters;
+        };
+        counters.chapter_quests = canvas.nodes.len();
+        counters.visible = self.ui.filter.apply(&canvas).len();
+        counters
+    }
+
+    /// The line the central placeholder shows under the chapter title.
+    pub fn chapter_status_line(&self) -> String {
+        let counters = self.counters();
+        let filtered = if counters.filtered() {
+            format!(
+                "{} filtered / {} visible in this chapter",
+                counters.chapter_quests.saturating_sub(counters.visible),
+                counters.visible
+            )
+        } else {
+            format!("{} visible in this chapter", counters.visible)
+        };
+        format!(
+            "{} chapters · {} quests · {}",
+            counters.chapters, counters.quests, filtered
+        )
+    }
+
+    /// A status line for the whole screen, including the unsynced waiting state.
+    pub fn sync_status(&self) -> String {
+        if let Some((code, message)) = &self.error {
+            return format!("{code}: {message}");
+        }
+        if !self.synced() {
+            return "waiting for the server snapshot…".to_owned();
+        }
+        if let Some(claim) = &self.last_claim {
+            return claim.clone();
+        }
+        self.chapter_status_line()
+    }
+
+    /// The active chapter's title, or the waiting placeholder.
+    pub fn active_chapter_title(&self) -> &str {
+        self.active_chapter_index()
+            .and_then(|index| self.chapters().get(index))
+            .map_or("Quest Book", |chapter| chapter.title.as_str())
+    }
+
+    /// Whether the filter currently hides anything.
+    pub fn filtered(&self) -> bool {
+        !self.ui.filter.text.is_empty() || !self.ui.filter.statuses.is_empty()
+    }
+
+    fn refresh_ui(&mut self) {
+        if let (Some(book), Some(progress), Some(engine)) = (
+            self.book.as_ref(),
+            self.progress.as_ref(),
+            self.engine.as_ref(),
+        ) {
+            self.ui.refresh(book, progress, engine);
+        }
+    }
+
+    fn rebuild_party_view(&mut self) {
+        let (Some(party), Some(viewer)) = (self.party.as_ref(), self.viewer.as_ref()) else {
+            self.party_view = None;
+            return;
+        };
+        let online: BTreeSet<PlayerId> = party
+            .members
+            .iter()
+            .filter(|member| member.online)
+            .map(|member| member.player.clone())
+            .collect();
+        self.party_view = Some(PartyView::build(party, viewer, &online));
+    }
+}
+
+impl Default for ClientQuestState {
+    fn default() -> Self {
+        Self::new(crate::ui::DEFAULT_VIEW)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::QuestStatus;
+    use crate::id::ChapterId;
+    use crate::model::{Chapter, Quest, Reward, Task, Visibility};
+    use crate::net::{decode_server_packet, encode_server_packet};
+    use crate::ui::QuestVisualState;
+    use std::num::NonZeroU32;
+
+    fn book() -> QuestBook {
+        let first = Quest::new(QuestId::new("start").unwrap(), "First")
+            .task(Task::Checkbox {
+                label: "look".into(),
+            })
+            .reward(Reward::Experience {
+                amount: NonZeroU32::new(10).unwrap(),
+                levels: false,
+            });
+        let second = Quest::new(QuestId::new("second").unwrap(), "Second")
+            .task(Task::Checkbox {
+                label: "walk".into(),
+            })
+            .requires(QuestId::new("start").unwrap())
+            .with_visibility(Visibility::Normal);
+        let chapter = Chapter::new(ChapterId::new("intro").unwrap(), "Intro")
+            .quest(second)
+            .quest(first);
+        QuestBook::new([chapter]).unwrap()
+    }
+
+    fn snapshot_packet(book: &QuestBook, progress: &Progress) -> ServerQuestPacket {
+        ServerQuestPacket::Snapshot {
+            snapshot: QuestSnapshotBook::build("gtnh", book, progress),
+            statuses: QuestSnapshotBook::statuses(book, progress),
+            book: Some(book.clone()),
+            progress: Some(progress.clone()),
+        }
+    }
+
+    #[test]
+    fn a_snapshot_round_trips_and_fills_the_cache() {
+        let book = book();
+        let mut progress = Progress::new();
+        progress.ensure(&book);
+        let packet = snapshot_packet(&book, &progress);
+        let bytes = encode_server_packet(&packet).unwrap();
+        let decoded = decode_server_packet(&bytes).unwrap();
+
+        let mut client = ClientQuestState::new(Rect::new(0, 0, 640, 480));
+        assert!(!client.synced());
+        assert_eq!(client.sync_status(), "waiting for the server snapshot…");
+
+        client.receive(decoded);
+        assert!(client.synced());
+        assert_eq!(client.chapters().len(), 1);
+        assert_eq!(client.chapters()[0].total, 1, "the second quest is locked");
+        assert_eq!(client.active_chapter_index(), Some(0));
+        assert_eq!(client.chapter_labels()[0], "Intro  0/1");
+        assert_eq!(client.counters().chapters, 1);
+        assert_eq!(client.counters().quests, 2);
+    }
+
+    #[test]
+    fn an_unsynced_screen_only_asks_for_a_snapshot() {
+        let mut client = ClientQuestState::new(Rect::new(0, 0, 800, 600));
+        assert_eq!(
+            client.apply(UiIntent::OpenBook),
+            vec![UiEffect::SnapshotRequested]
+        );
+        assert_eq!(
+            client.apply(UiIntent::SelectChapter(ChapterId::new("intro").unwrap())),
+            Vec::<UiEffect>::new()
+        );
+        assert!(client.chapters().is_empty());
+    }
+
+    #[test]
+    fn a_progress_delta_updates_statuses_and_the_chapter_counts() {
+        let book = book();
+        let mut progress = Progress::new();
+        progress.ensure(&book);
+        let mut client = ClientQuestState::new(Rect::new(0, 0, 640, 480));
+        client.receive(snapshot_packet(&book, &progress));
+        client.receive(ServerQuestPacket::ProgressDelta {
+            quest: QuestId::new("start").unwrap(),
+            status: QuestStatus::Complete,
+            tasks: Vec::new(),
+        });
+        assert_eq!(
+            client.statuses.get(&QuestId::new("start").unwrap()),
+            Some(&QuestStatus::Complete)
+        );
+        assert_eq!(client.chapters()[0].total, 1);
+        assert_eq!(client.chapters()[0].claimable, 1);
+    }
+
+    #[test]
+    fn hidden_quests_are_not_counted() {
+        let mut quest =
+            Quest::new(QuestId::new("secret").unwrap(), "Secret").task(Task::Checkbox {
+                label: "look".into(),
+            });
+        quest = quest.with_visibility(Visibility::Hidden);
+        let chapter = Chapter::new(ChapterId::new("intro").unwrap(), "Intro").quest(quest);
+        let book = QuestBook::new([chapter]).unwrap();
+        let mut progress = Progress::new();
+        progress.ensure(&book);
+        let mut client = ClientQuestState::new(Rect::new(0, 0, 640, 480));
+        client.receive(snapshot_packet(&book, &progress));
+        assert_eq!(client.chapters()[0].total, 0);
+    }
+}

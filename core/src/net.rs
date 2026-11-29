@@ -12,13 +12,17 @@ use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
 
-use crate::engine::QuestStatus;
+use crate::engine::{Progress, QuestStatus};
 use crate::id::{ChapterId, PlayerId, QuestId, ResourceId};
-use crate::model::ItemStackSpec;
+use crate::model::{ItemStackSpec, QuestBook};
 use crate::party::{PartyInfo, RewardPolicy};
+use crate::ui::QuestDetailView;
 
 /// The largest message this protocol accepts.
-pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+///
+/// A full quest book travels in one `Snapshot`, so the cap is vanilla's custom-payload body
+/// limit (1 MiB) rather than a screen-sized frame.
+pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 
 /// The quest-book packet version.
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -246,6 +250,80 @@ pub struct QuestSnapshotBook {
     pub chapters: Vec<ChapterSnapshot>,
 }
 
+impl QuestSnapshotBook {
+    /// Project every visible chapter, quest, task and reward for one player.
+    ///
+    /// The client runs the real [`crate::ui::UiState`] on the `QuestBook` and `Progress` sent
+    /// beside this projection; this snapshot is the small, stable read model a client can cache
+    /// and render without rebuilding the book.
+    pub fn build(book_id: &str, book: &QuestBook, progress: &Progress) -> Self {
+        let chapters = book
+            .chapters()
+            .iter()
+            .map(|chapter| ChapterSnapshot {
+                id: chapter.id.clone(),
+                title: chapter.title.clone(),
+                description: chapter.description.clone(),
+                icon: chapter.icon.clone(),
+                order: chapter.order,
+                quests: chapter
+                    .quests
+                    .iter()
+                    .filter_map(|quest| {
+                        let detail = QuestDetailView::build(book, progress, &quest.id, None, None)?;
+                        Some(QuestSnapshot {
+                            id: quest.id.clone(),
+                            title: quest.title.clone(),
+                            description: quest.description.clone(),
+                            icon: quest.icon.clone(),
+                            position: quest.position,
+                            size: quest.size,
+                            status: detail.status,
+                            is_main: quest.is_main,
+                            repeatable: quest.repeatable.is_some(),
+                            tasks: detail
+                                .tasks
+                                .iter()
+                                .map(|task| TaskSnapshot {
+                                    kind: task.kind.clone(),
+                                    label: task.label.clone(),
+                                    current: task.current,
+                                    required: task.required,
+                                    done: task.done,
+                                    can_detect: task.can_detect,
+                                    can_check: task.can_check,
+                                })
+                                .collect(),
+                            rewards: detail
+                                .rewards
+                                .iter()
+                                .map(|reward| RewardSnapshot {
+                                    kind: reward.kind.clone(),
+                                    label: reward.label.clone(),
+                                    claimed: reward.claimed,
+                                    options: reward.options.clone(),
+                                })
+                                .collect(),
+                        })
+                    })
+                    .collect(),
+            })
+            .collect();
+        Self {
+            book_id: book_id.to_owned(),
+            chapters,
+        }
+    }
+
+    /// Every quest's status in one map, the side table of a `Snapshot`.
+    pub fn statuses(book: &QuestBook, progress: &Progress) -> BTreeMap<QuestId, QuestStatus> {
+        book.order()
+            .iter()
+            .map(|id| (id.clone(), progress.status(id)))
+            .collect()
+    }
+}
+
 /// A client request over the quest-book channel.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -299,6 +377,12 @@ pub enum ServerQuestPacket {
         snapshot: QuestSnapshotBook,
         /// One status per quest.
         statuses: BTreeMap<QuestId, QuestStatus>,
+        /// The validated book itself, so the client can run the same `UiState` as the server.
+        #[serde(default)]
+        book: Option<QuestBook>,
+        /// The player's full progress, paired with `book`.
+        #[serde(default)]
+        progress: Option<Progress>,
     },
     /// One quest's progress changed.
     ProgressDelta {
@@ -592,6 +676,8 @@ mod tests {
                 }],
             },
             statuses: BTreeMap::new(),
+            book: None,
+            progress: None,
         };
         let bytes = encode_server_packet(&packet).unwrap();
         assert_eq!(decode_server_packet(&bytes).unwrap(), packet);
