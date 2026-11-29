@@ -14,4 +14,4 @@ capabilities = ["registries"]
 game = "26.3"
 # Temporary: local fork branch `feat/5437-vanilla-widgets` (sunrise#7231 + #7248).
 # Revert this pin alone once both land on master.
-sunrise = "ff596f47af762136bf30ca4abd6a527e1846684d"
+sunrise = "78446cf0cc8bd830a0866a315c7153c2b95b9c5f"
