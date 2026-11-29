@@ -4,19 +4,25 @@
 The core crate is the tested artefact. This script materialises one native package
 project under `dist/`: the core's modules become the package source, `mod/native.rs`
 is its `native` module, and the manifest/assets are copied in. `--build` then runs
-`cargo sunrise-mod build` in that project, which fetches the pinned SDK and packs the
-real package.
+`cargo sunrise-mod build` in that project, which fetches the pinned SDK, compiles the
+mod's library against the game, and packs the real package (with its `uses.json`).
 
 Without `--build` the script still validates everything that needs no game SDK: safe
 paths, one entry per path, a legal id/version/licence, and the files a native package
 requires.
 
-`--pack` writes the `.smod` itself without fetching an SDK: a native package is a
-source bundle the install side compiles, so the archive is the validated staging tree
-minus the registry page. It carries no `uses.json`, which means the package is made
-for exactly the build it pins (`Verdict::MadeFor`); `cargo sunrise-mod build` would
-add the table, but it cannot run against a Sunrise revision without a signed SDK
-release. Use `--pack` only for a build pinned to a revision you build locally.
+A native `.smod` is a **source bundle**, not a shared library: the game build compiles
+`src/` into `native-mods.json`'s libraries when the mod is installed. There is no
+compiled `.so` in the archive, and `runtime/` is for data files the mod opens (each
+listed in `[runtime]`), never for code. Putting a `.so` under `runtime/` would be
+refused as an executable package file and would not be loaded.
+
+So when a Sunrise revision has no published SDK, `--build --sdk-dir <checkout>` builds
+one from that checkout (`tools/developer_sdk.sh`), builds the mod tool in debug mode
+(the only build that accepts a developer key), and compiles the mod against it. The
+`.smod` it writes is the real package, pinned to that exact build. `--pack` remains for
+a source-only archive without an SDK; it carries no `uses.json`, so it is usable only
+on the exact build it pins and has not been compiled or fit-checked.
 """
 
 from __future__ import annotations
@@ -219,10 +225,112 @@ def build(staging: Path) -> Path | None:
     if shutil.which("cargo-sunrise-mod") is None:
         fail("cargo-sunrise-mod is not on PATH")
     subprocess.run(["cargo", "sunrise-mod", "build"], cwd=staging, check=True)
+    return built_package(staging)
+
+
+def built_package(staging: Path) -> Path:
     packages = sorted((staging / "target" / "sunrise-mod").glob("*.smod"))
     if not packages:
         fail("cargo sunrise-mod build produced no .smod")
     return packages[-1]
+
+
+def git_head(checkout: Path) -> str:
+    try:
+        return subprocess.check_output(
+            ["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True
+        ).strip()
+    except (OSError, subprocess.CalledProcessError) as error:
+        fail(f"cannot read the commit of {checkout}: {error}")
+
+
+def build_debug_tool(checkout: Path) -> Path:
+    """Build `cargo-sunrise-mod` in debug mode, the only build that trusts a developer key."""
+    target = Path(os.environ.get("CARGO_TARGET_DIR", checkout / "target")).resolve()
+    tool = target / "debug" / "cargo-sunrise-mod"
+    # Always ask Cargo: a tool built from another commit must be rebuilt, and an up-to-date
+    # one costs a no-op. Only a debug build trusts `SUNRISE_SDK_TRUSTED_KEY`.
+    print(f"building the mod tool from {checkout} (debug)")
+    subprocess.run(
+        ["cargo", "build", "--locked", "-p", "cargo-sunrise-mod"],
+        cwd=checkout,
+        check=True,
+        env={**os.environ, "CARGO_TARGET_DIR": str(target)},
+    )
+    if not tool.is_file():
+        fail(f"the mod tool build wrote no {tool}")
+    return tool
+
+
+def developer_sdk(checkout: Path, commit: str) -> Path:
+    """Build the checkout's developer SDK once and return its release base folder.
+
+    `tools/developer_sdk.sh` refuses an existing output folder, so the base is stable per
+    commit and reused when it already holds the signed `sdk-<commit>/sdk.json`.
+    """
+    base = Path(
+        os.environ.get(
+            "BETTER_QUESTING_SDK_BASE",
+            checkout / "target" / f"developer-sdk-{commit[:12]}",
+        )
+    ).resolve()
+    sdk = base / f"sdk-{commit}"
+    if not (sdk / "sdk.json").is_file():
+        script = checkout / "tools" / "developer_sdk.sh"
+        if not script.is_file():
+            fail(f"{checkout} is not a Sunrise checkout: no {script}")
+        print(f"building the developer SDK for {commit[:12]} in {base} (first run is slow)")
+        subprocess.run(
+            ["bash", str(script), str(base)],
+            cwd=checkout,
+            check=True,
+            env=os.environ.copy(),
+        )
+    for required in (sdk / "sdk.json", base / "developer-key.pub"):
+        if not required.is_file():
+            fail(f"the developer SDK is incomplete: no {required}")
+    return base
+
+
+def build_from_checkout(staging: Path, checkout: Path, commit: str) -> Path:
+    """Compile the mod against a developer SDK built from `checkout`.
+
+    The mod tool's `build` compiles the library against the checkout's game, then packs the
+    source `.smod` with `uses.json`. The library itself lives in the installed game build,
+    never in the package.
+    """
+    head = git_head(checkout)
+    if head != commit:
+        fail(
+            f"{checkout} is at {head}, but the manifest pins {commit}; "
+            "check out the pinned commit first"
+        )
+    tool = build_debug_tool(checkout)
+    base = developer_sdk(checkout, commit)
+    key = (base / "developer-key.pub").read_text().strip()
+    environment = os.environ.copy()
+    environment["SUNRISE_SDK_BASE"] = str(base)
+    environment["SUNRISE_SDK_TRUSTED_KEY"] = key
+    environment["PATH"] = f"{tool.parent}{os.pathsep}{environment.get('PATH', '')}"
+    environment.setdefault(
+        "CARGO_TARGET_DIR",
+        str(Path(os.environ.get("CARGO_TARGET_DIR", checkout / "target")).resolve()),
+    )
+    subprocess.run(["cargo", "sunrise-mod", "build"], cwd=staging, check=True, env=environment)
+    return built_package(staging)
+
+
+def check_native_package(package: Path) -> None:
+    """Refuse a source-only package: a compiled build must carry its fit table."""
+    with zipfile.ZipFile(package) as archive:
+        names = set(archive.namelist())
+    if "uses.json" not in names:
+        fail(f"{package} has no uses.json: the native build did not run")
+    if any(
+        name.startswith("runtime/") and name.endswith((".so", ".dylib", ".dll"))
+        for name in names
+    ):
+        fail(f"{package} carries code under runtime/, which the package reader refuses")
 
 
 def main() -> None:
@@ -230,19 +338,27 @@ def main() -> None:
     parser.add_argument(
         "--build",
         action="store_true",
-        help="run `cargo sunrise-mod build` in the assembled native project",
+        help=(
+            "compile the mod and write the .smod; with --sdk-dir, build a developer SDK "
+            "from that checkout when no published SDK exists"
+        ),
     )
     parser.add_argument(
         "--pack",
         action="store_true",
-        help="write the .smod locally, without fetching an SDK (pinned-build only)",
+        help="write a source-only .smod without compiling or fit-checking it",
     )
     parser.add_argument(
         "--sdk-dir",
         type=Path,
-        help="a local Sunrise checkout (its crates/) to write the package's Cargo.lock",
+        help=(
+            "a local Sunrise checkout: writes the package's Cargo.lock, and with --build, "
+            "compiles against a developer SDK built from it"
+        ),
     )
     args = parser.parse_args()
+    if args.pack and args.build:
+        fail("--pack and --build both write dist/better_questing.smod; choose one")
 
     manifest = read_manifest()
     version = manifest["version"]
@@ -259,9 +375,20 @@ def main() -> None:
             entries = len(zip_file.infolist())
         print(f"{package} ({package.stat().st_size} bytes, {entries} entries)")
     if args.build:
-        package = build(staging)
+        if args.sdk_dir is not None:
+            package = build_from_checkout(
+                staging, args.sdk_dir.resolve(), manifest["native"]["sunrise"]
+            )
+            check_native_package(package)
+            archive = DIST / "better_questing.smod"
+            shutil.copy2(package, archive)
+            package = archive
+        else:
+            package = build(staging)
         if package is not None:
-            print(f"{package} ({package.stat().st_size} bytes)")
+            with zipfile.ZipFile(package) as zip_file:
+                entries = len(zip_file.infolist())
+            print(f"{package} ({package.stat().st_size} bytes, {entries} entries)")
 
 
 if __name__ == "__main__":
