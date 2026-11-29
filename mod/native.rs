@@ -771,6 +771,25 @@ impl Hooks for BetterQuesting {
         crate::native::screen::on_screen_init(host, event);
     }
 
+    /// `Esc` closes one layer at a time: the party page, then the detail panel, then the screen.
+    fn screen_key_pressed_pre(
+        &self,
+        _host: &mut dyn ClientHost,
+        event: &mut mod_api::ScreenKeyPressedPreEvent<'_>,
+    ) -> Flow {
+        if event.repeat
+            || event.screen.mod_screen != Some(MOD_ID)
+            || event.key != "key.keyboard.escape"
+        {
+            return Flow::Continue;
+        }
+        if crate::native::screen::escape() {
+            event.cancelled = true;
+            return Flow::Cancel;
+        }
+        Flow::Continue
+    }
+
     fn screen_render_background(
         &self,
         host: &dyn ClientHost,
