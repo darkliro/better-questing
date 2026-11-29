@@ -99,8 +99,22 @@ After a `Subject::ProgressDelta`, refresh `Progress` in the screen and call
 locally. `QuestDetailView` and `CanvasNodeView` are recomputed from `Progress`,
 so the screen keeps no duplicate counters.
 
-## 5. What remains outside the core
+## 5. Where the seam lives
 
-Only the painter and the input adapter. Upstream still owes a scrolling list
-with clipping (#5437, #1173); `native::screen::QuestScreen` is the seam to
-implement then. Nothing in `core` needs to change.
+`core::client::ClientQuestState` is the client cache: it keeps the last
+`ServerQuestPacket::Snapshot` (the `QuestBook`, the player's `Progress` and the
+projected `QuestSnapshotBook`) plus the local `UiState`. `apply(UiIntent)`
+validates and applies every local transition there, so the renderer only reads
+`chapters()`, `chapter_labels()`, `counters()` and `sync_status()`.
+
+`native::screen` mounts the typed controls (`TextField`, `Button`), forwards
+their callbacks as `UiIntent`s, and maps the returned `UiEffect`s to
+`ClientQuestPacket`s. `mod/native.rs` registers the two raw payload channels
+(`better_questing:c2s` / `:s2c`), sends a snapshot on login, on
+`/bq_admin reload`/`import_gtnh` and after every mutation, and answers screen
+actions through the same `run_user` path as `/bq_user`.
+
+The Sunrise fork this package pins (sunrise#7231 / #7248) still does not
+re-export `SelectionList`, `CycleButton` or `StringWidget` from `mod_api`, so
+the sidebar is a column of typed `Button`s and the filter cycles through its
+presets on press. When those exports land, only `native::screen` changes.

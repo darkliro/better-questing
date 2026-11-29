@@ -452,6 +452,72 @@ mod tests {
     }
 
     #[test]
+    fn chapter_search_and_filter_intents_update_the_view() {
+        let book = book();
+        let mut progress = Progress::new();
+        progress.ensure(&book);
+        let mut client = ClientQuestState::new(Rect::new(0, 0, 640, 480));
+        client.receive(snapshot_packet(&book, &progress));
+
+        assert_eq!(client.counters().chapter_quests, 1);
+        assert_eq!(client.counters().visible, 1);
+        assert!(!client.counters().filtered());
+
+        let effects = client.apply(UiIntent::Search("zzz".to_owned()));
+        assert_eq!(effects, vec![UiEffect::SearchChanged("zzz".to_owned())]);
+        assert_eq!(client.counters().visible, 0);
+        assert!(client.counters().filtered());
+
+        client.apply(UiIntent::Search(String::new()));
+        assert_eq!(client.counters().visible, 1);
+
+        let effects = client.apply(UiIntent::ToggleStatus(QuestVisualState::Claimable));
+        assert!(matches!(effects.as_slice(), [UiEffect::SearchChanged(_)]));
+        assert!(
+            client
+                .ui
+                .filter
+                .statuses
+                .contains(&QuestVisualState::Claimable)
+        );
+        assert_eq!(client.counters().visible, 0);
+
+        client.apply(UiIntent::ToggleStatus(QuestVisualState::Claimable));
+        assert_eq!(client.counters().visible, 1);
+    }
+
+    #[test]
+    fn a_live_snapshot_replaces_the_rows_without_losing_the_search() {
+        let book = book();
+        let mut progress = Progress::new();
+        progress.ensure(&book);
+        let mut client = ClientQuestState::new(Rect::new(0, 0, 640, 480));
+        client.receive(snapshot_packet(&book, &progress));
+        client.apply(UiIntent::Search("sec".to_owned()));
+        let first_revision = client.revision;
+
+        let mut unlocked = progress;
+        unlocked
+            .get_mut(&QuestId::new("start").unwrap())
+            .unwrap()
+            .status = QuestStatus::Complete;
+        unlocked
+            .get_mut(&QuestId::new("second").unwrap())
+            .unwrap()
+            .status = QuestStatus::Unlocked;
+        client.receive(snapshot_packet(&book, &unlocked));
+
+        assert!(client.revision > first_revision);
+        assert_eq!(client.ui.filter.text, "sec");
+        assert_eq!(client.chapters()[0].total, 2);
+        assert_eq!(
+            client.counters().visible,
+            1,
+            "the second quest is now visible"
+        );
+    }
+
+    #[test]
     fn an_unsynced_screen_only_asks_for_a_snapshot() {
         let mut client = ClientQuestState::new(Rect::new(0, 0, 800, 600));
         assert_eq!(

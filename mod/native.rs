@@ -35,7 +35,8 @@ use mod_api::{
     PayloadDirection, PayloadHandleError, PayloadId, PayloadProtocol, PickupXpEvent,
     PlayerAdvancementDoneEvent, PlayerChangedDimensionEvent, PlayerDestroyedBlockEvent,
     PlayerInventoryChangedEvent, PlayerLoggedInEvent, PlayerRef, RegisterCommandsEvent,
-    RightClickItemEvent, ServerHost, ServerTickEvent, Tag, Text,
+    RightClickItemEvent, ScreenInitPostEvent, ScreenRenderPostEvent, ServerHost, ServerTickEvent,
+    Tag, Text,
 };
 
 use crate::commands::{self, AdminCommand, Command as CoreCommand, UserCommand};
@@ -740,6 +741,16 @@ impl Hooks for BetterQuesting {
         let _ = open_quest_screen(host);
         *event.cancellation_result = InteractionResult::Success;
         Flow::Cancel
+    }
+
+    fn screen_init_post(&self, host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>) {
+        let _ = host;
+        crate::native::screen::on_screen_init(host, event);
+    }
+
+    fn screen_render_post(&self, host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
+        let _ = host;
+        crate::native::screen::on_render(event);
     }
 }
 
