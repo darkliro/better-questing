@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "better_questing_core"
-version = "0.2.1"
+version = "0.3.0-dev.1"
 dependencies = [
  "serde",
  "serde_json",
