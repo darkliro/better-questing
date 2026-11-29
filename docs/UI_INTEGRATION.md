@@ -114,7 +114,7 @@ their callbacks as `UiIntent`s, and maps the returned `UiEffect`s to
 `/bq_admin reload`/`import_gtnh` and after every mutation, and answers screen
 actions through the same `run_user` path as `/bq_user`.
 
-The graph and the detail panel are two custom `ScreenWidget`s. They translate
+The graph and the detail frame are two custom `ScreenWidget`s. They translate
 pointer events into `UiIntent`s; `DragGesture`, `CanvasViewport::quest_at`,
 `detail_layout` / `detail_action_at` and `clamp_tooltip` do the thresholds,
 culling, hit-testing and tooltip clamping in `core::ui`, and the widgets only
@@ -122,9 +122,25 @@ paint the projected `CanvasNodeView`, `CanvasEdgeView` and `QuestDetailView`
 rows. Panel backgrounds draw in `screen_render_background`, so the post pass
 only overlays the header and the hover tooltip.
 
-The Sunrise fork this package pins (sunrise#7231 / #7248) still does not
-re-export `SelectionList`, `CycleButton`, `Checkbox`, `ScrollPanel` or
-`StringWidget` from `mod_api`, so the sidebar is a column of typed `Button`s,
-the filter cycles through its presets on press, and the detail rows are drawn
-and hit-tested from the core layout. When those exports land, only
-`native::screen` changes.
+## 6. Vanilla widgets (sunrise#7231 / #7248)
+
+The pinned fork re-exports the vanilla screen widgets at the `mod_api` root, so
+the screen mounts them instead of drawing chrome by hand:
+
+| Where | Widget | Data |
+| --- | --- | --- |
+| chapter sidebar | `SelectionList` (`row_height(20.0)`) | `chapter_labels()`, selection = `active_chapter_index()` |
+| filter | `CycleButton` | `FILTER_LABELS`, index = the core filter |
+| checkbox tasks | `Checkbox` | `TaskDetailView::done` / `can_check`, click → `UiIntent::ToggleCheckbox` |
+| detail content | `ScrollPanel` | `detail_layout().rows`, scrolled by the core's `max_scroll` |
+| detail title, badge, party header | `StringWidget` | the projected strings |
+| quest description | `MultiLineTextWidget` | `QuestDetailView::description`, capped to the row |
+
+The mounted checkboxes sit over the detail rows and are repositioned and hidden
+each tick from `detail_layout`, so scrolling never draws or hit-tests a row
+outside the content band. The party page mounts a `SelectionList` of members or
+of the received invitations, a `TextField` and the action `Button`s; it rebuilds
+on every party snapshot, so an invitation, a join or a kick shows up live.
+
+`Esc` closes one layer at a time: the party page, then the detail panel, then
+the screen itself (`screen_key_pressed_pre` cancels only the first two).

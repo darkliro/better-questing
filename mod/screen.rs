@@ -1,28 +1,36 @@
 //! `QuestScreen`: the thin renderer over [`crate::client::ClientQuestState`].
 //!
-//! The screen owns no quest logic. It mounts typed Sunrise widgets and two custom widgets (the
-//! graph canvas and the detail panel), forwards their callbacks as `UiIntent`s to the core cache,
-//! and paints the resulting view models. Hit-testing, pan/zoom thresholds, culling and the detail
-//! row layout all live in `crate::ui`; networking lives in `native.rs`.
+//! The screen owns no quest logic. It mounts typed Sunrise widgets, forwards their callbacks as
+//! `UiIntent`s to the core cache, and paints the resulting view models. Hit-testing, pan/zoom
+//! thresholds, culling and the detail row layout all live in `crate::ui`; networking lives in
+//! `native.rs`.
 //!
-//! The Sunrise fork this package targets (#7248) does not re-export `SelectionList`,
-//! `CycleButton`, `Checkbox` or `StringWidget` from `mod_api` yet, so the sidebar is a column of
-//! typed `Button`s, the filter cycles the presets itself, and the canvas and the detail rows are
-//! custom [`ScreenWidget`]s painted with `DrawContext`.
+//! Vanilla widgets carry the chrome the fork re-exports from `mod_api`:
+//!
+//! - [`SelectionList`] for the chapter sidebar, the party members and the received invitations;
+//! - [`CycleButton`] for the `All / Available / Completed` filter;
+//! - [`Checkbox`] for the quest's checkbox tasks;
+//! - [`ScrollPanel`] for the scrolling detail content, with [`StringWidget`] and
+//!   [`MultiLineTextWidget`] for the header, the badges and the wrapped description.
+//!
+//! The quest graph and the party-free detail frame stay custom [`ScreenWidget`]s: their geometry,
+//! culling and hit-testing are core view-model work, not renderer work.
 
 use std::sync::Mutex;
 
 use mod_api::{
-    Button, ClientHost, DrawContext, ScreenInitPostEvent, ScreenRenderPostEvent, ScreenWidget,
-    ScreenWidgetId, ScreenWidgets, Text, TextField,
+    Button, Checkbox, ClientHost, CycleButton, DrawContext, MultiLineTextWidget,
+    ScreenInitPostEvent, ScreenRenderPostEvent, ScreenWidget, ScreenWidgetId, ScreenWidgets,
+    ScrollPanel, SelectionList, StringWidget, Text, TextField,
 };
 
 use crate::client::{ClientQuestState, FILTER_LABELS};
-use crate::id::QuestId;
-use crate::net::{ClientQuestPacket, ServerQuestPacket};
+use crate::id::{PlayerId, QuestId};
+use crate::net::{ClientQuestPacket, PartyAction, ServerQuestPacket};
+use crate::party::PartyInviteInfo;
 use crate::ui::{
     CanvasViewport, DEFAULT_VIEW, DetailAction, DetailLayout, DetailRowKind, DragGesture,
-    DragOutcome, EdgeState, QuestDetailView, QuestVisualState, Rect, UiEffect, UiIntent,
+    DragOutcome, EdgeState, PartyView, QuestDetailView, QuestVisualState, Rect, UiEffect, UiIntent,
     detail_action_at, detail_layout,
 };
 
@@ -54,6 +62,21 @@ struct Layout {
     body: [f32; 4],
 }
 
+/// The rectangles of the party page, in GUI pixels.
+///
+/// Both party modes (in a party, invited to one) share the same skeleton: a field and its primary
+/// action on top, a selection list under it, and two more actions at the bottom.
+#[derive(Clone, Copy, Debug)]
+struct PartyLayout {
+    header: [f32; 4],
+    status: [f32; 4],
+    field: [f32; 4],
+    primary: [f32; 4],
+    list: [f32; 4],
+    secondary: [f32; 4],
+    tertiary: [f32; 4],
+}
+
 /// The graph and detail rectangles inside the central body.
 fn panes(layout: &Layout, show_detail: bool) -> ([f32; 4], [f32; 4]) {
     let body = layout.body;
@@ -76,18 +99,33 @@ fn layout(width: f32, height: f32) -> Layout {
     let height = height.max(180.0);
     let panel = [8.0, 8.0, width - 16.0, height - 16.0];
     let top = panel[1] + 8.0;
-    let field_width = (panel[2] * 0.26).clamp(80.0, 200.0);
     let row = 20.0;
+    let gap = 8.0;
+    let left = panel[0] + 8.0;
+    let right = panel[0] + panel[2] - 8.0;
+    // The right-hand cluster is anchored to the panel's right edge, so it never moves with the
+    // window; the left-hand one takes what is left, shrinking the search field and then `Fit`.
+    let close = [right - 80.0, top, 80.0, row];
+    let party = [close[0] - gap - 80.0, top, 80.0, row];
+    let detect = [party[0] - gap - 76.0, top, 76.0, row];
+    let claim_all = [detect[0] - gap - 82.0, top, 82.0, row];
+    let spare = (claim_all[0] - gap - left).max(0.0);
+    let field_width = (spare * 0.42).clamp(0.0, 200.0);
+    let search = [left, top, field_width, row];
+    let filter = [left + field_width + gap, top, 96.0, row];
+    let fit_x = filter[0] + 96.0 + gap;
+    let fit_width = (claim_all[0] - gap - fit_x).clamp(0.0, 52.0);
+    let fit = [fit_x, top, fit_width, row];
     let list_width = (panel[2] * 0.32).clamp(150.0, 280.0);
     Layout {
         panel,
-        search: [panel[0] + 8.0, top, field_width, row],
-        filter: [panel[0] + 16.0 + field_width, top, 96.0, row],
-        fit: [panel[0] + 24.0 + field_width + 96.0, top, 52.0, row],
-        party: [panel[0] + panel[2] - 176.0, top, 80.0, row],
-        close: [panel[0] + panel[2] - 88.0, top, 80.0, row],
-        detect: [panel[0] + panel[2] - 344.0, top, 76.0, row],
-        claim_all: [panel[0] + panel[2] - 264.0, top, 82.0, row],
+        search,
+        filter,
+        fit,
+        party,
+        close,
+        detect,
+        claim_all,
         header: [panel[0] + 8.0, top + 28.0],
         list: [panel[0] + 8.0, top + 48.0, list_width, panel[3] - 56.0],
         body: [
@@ -99,9 +137,64 @@ fn layout(width: f32, height: f32) -> Layout {
     }
 }
 
-/// The sidebar rows that fit the list rectangle.
-fn visible_rows(layout: &Layout) -> usize {
-    (layout.list[3] / 20.0).floor().max(0.0) as usize
+fn party_layout(layout: &Layout) -> PartyLayout {
+    let [x, y, w, h] = layout.body;
+    let pad = 8.0;
+    let inner = (w - pad * 2.0).max(40.0);
+    let top = y + 34.0;
+    let field_w = (inner * 0.42).clamp(80.0, 220.0);
+    let bottom = (y + h - 22.0).max(top + 44.0);
+    PartyLayout {
+        header: [x + pad, y + 2.0, inner, 12.0],
+        status: [x + pad, y + 16.0, inner, 12.0],
+        field: [x + pad, top, field_w, 20.0],
+        primary: [x + pad + field_w + 6.0, top, 76.0, 20.0],
+        list: [
+            x + pad,
+            top + 24.0,
+            inner,
+            (bottom - 6.0 - (top + 24.0)).max(24.0),
+        ],
+        secondary: [x + pad, bottom, 76.0, 20.0],
+        tertiary: [x + pad + 82.0, bottom, 76.0, 20.0],
+    }
+}
+
+/// The row height of the chapter sidebar and the party lists, in GUI pixels.
+const LIST_ROW: f32 = 20.0;
+
+/// The widgets the screen mounts and unmounts as one batch.
+#[derive(Default)]
+struct Mounted {
+    /// Everything to remove on the next remount, search field and top-bar buttons included.
+    owned: Vec<ScreenWidgetId>,
+    /// The filter cycle button, kept so its index can be synced without a remount.
+    filter: Option<ScreenWidgetId>,
+    /// One checkbox per task, `None` for the tasks that are not checkboxes.
+    tasks: Vec<Option<ScreenWidgetId>>,
+}
+
+/// A read-only snapshot of everything the widget tree is built from.
+///
+/// Building widgets under the global state lock would deadlock: the callbacks they own take the
+/// lock again. So the state is copied out once, the lock released, and the tree built from the copy.
+struct MountData {
+    tab: Tab,
+    layout: Layout,
+    party: PartyLayout,
+    search: String,
+    filter: usize,
+    labels: Vec<String>,
+    active_chapter: Option<usize>,
+    detail: Option<QuestDetailView>,
+    detail_rows: Vec<(usize, [f32; 4])>,
+    detail_content: [f32; 4],
+    party_view: Option<PartyView>,
+    invites: Vec<PartyInviteInfo>,
+    party_name: String,
+    party_player: String,
+    member_sel: Option<usize>,
+    invite_sel: Option<usize>,
 }
 
 struct ScreenState {
@@ -110,17 +203,22 @@ struct ScreenState {
     layout: Layout,
     graph_rect: [f32; 4],
     detail_rect: [f32; 4],
-    chapter_ids: Vec<ScreenWidgetId>,
-    graph_id: Option<ScreenWidgetId>,
-    detail_id: Option<ScreenWidgetId>,
-    filter_id: Option<ScreenWidgetId>,
+    mounted: Mounted,
     shown_revision: u64,
+    /// Bumped whenever the mounted tree is stale (tab switch, `Esc`, resize).
+    epoch: u64,
+    mounted_epoch: u64,
     snapshot_requested: bool,
     detail_scroll: i32,
     detail_for: Option<QuestId>,
     hover: Option<QuestId>,
     tooltip_at: (i32, i32),
     gesture: DragGesture,
+    party_name: String,
+    party_player: String,
+    member_sel: Option<usize>,
+    invite_sel: Option<usize>,
+    viewer_checked: bool,
 }
 
 impl ScreenState {
@@ -133,17 +231,21 @@ impl ScreenState {
             layout,
             graph_rect,
             detail_rect,
-            chapter_ids: Vec::new(),
-            graph_id: None,
-            detail_id: None,
-            filter_id: None,
+            mounted: Mounted::default(),
             shown_revision: 0,
+            epoch: 0,
+            mounted_epoch: 0,
             snapshot_requested: false,
             detail_scroll: 0,
             detail_for: None,
             hover: None,
             tooltip_at: (0, 0),
             gesture: DragGesture::default(),
+            party_name: String::new(),
+            party_player: String::new(),
+            member_sel: None,
+            invite_sel: None,
+            viewer_checked: false,
         }
     }
 
@@ -165,6 +267,37 @@ impl ScreenState {
             self.detail_for = selected;
             self.detail_scroll = 0;
         }
+    }
+
+    /// Ask for a remount on the next tick.
+    fn invalidate(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    /// Switch the central pane, keeping the camera, the chapter and the selection.
+    fn set_tab(&mut self, tab: Tab) {
+        if self.tab == tab {
+            return;
+        }
+        self.tab = tab;
+        self.detail_scroll = 0;
+        self.relayout();
+        self.invalidate();
+    }
+
+    /// One `Esc` press: close the innermost open layer. Returns whether it was consumed.
+    fn escape(&mut self) -> bool {
+        if self.tab == Tab::Party {
+            self.set_tab(Tab::Quests);
+            return true;
+        }
+        if self.client.detail().is_some() {
+            self.client.apply(UiIntent::ClearSelection);
+            self.relayout();
+            self.invalidate();
+            return true;
+        }
+        false
     }
 }
 
@@ -206,13 +339,42 @@ pub fn request_snapshot(host: &mut dyn ClientHost) {
     }
 }
 
+/// Learn the local player's identity once so the core can project the party panel.
+fn sync_viewer(host: &mut dyn ClientHost) {
+    let done = with_state(|state| std::mem::replace(&mut state.viewer_checked, true));
+    if done != Some(false) {
+        return;
+    }
+    let Some(player) = host.local_player() else {
+        // Not in a world yet: try again on the next tick.
+        with_state(|state| state.viewer_checked = false);
+        return;
+    };
+    let name = player
+        .entity()
+        .name(host)
+        .unwrap_or_else(|| player.uuid().to_string());
+    let identity = PlayerId::new(name)
+        .or_else(|_| PlayerId::new(player.uuid().to_string()))
+        .ok();
+    if let Some(identity) = identity {
+        with_state(|state| state.client.set_viewer(identity));
+    }
+}
+
 /// Open the book screen, requesting a snapshot first when nothing is cached.
 pub fn open(host: &mut dyn ClientHost) {
     if host.mod_screen() == Some(MOD_ID) {
         return;
     }
+    sync_viewer(host);
     request_snapshot(host);
     let _ = host.mod_screen_open(MOD_ID);
+}
+
+/// One `Esc` press over the book screen. Returns `true` when the screen took it.
+pub fn escape() -> bool {
+    with_state(ScreenState::escape).unwrap_or(false)
 }
 
 /// The packet one core effect becomes, or `None` for a purely local effect.
@@ -239,6 +401,13 @@ fn send_effects(host: &mut dyn ClientHost, effects: Vec<UiEffect>) {
             send_client_packet(host, &packet);
         }
     }
+}
+
+/// Apply one party action and forward its packet.
+fn party_action(host: &mut dyn ClientHost, action: PartyAction) {
+    let effects =
+        with_state(|state| state.client.apply(UiIntent::PartyAction(action))).unwrap_or_default();
+    send_effects(host, effects);
 }
 
 fn node_colors(state: QuestVisualState) -> (u32, u32) {
@@ -297,9 +466,14 @@ fn graph_frame() -> Option<GraphFrame> {
         let canvas = state.client.canvas()?;
         let viewport: &CanvasViewport = state.client.viewport();
         let selected = state.client.ui.selected.clone();
+        let filter = state.client.ui.filter.clone();
         let mut positions = Vec::new();
         let mut nodes = Vec::new();
-        for node in viewport.visible_nodes(&canvas) {
+        for node in viewport
+            .visible_nodes(&canvas)
+            .into_iter()
+            .filter(|node| filter.matches(node))
+        {
             let Some(rect) = viewport.world_rect_to_screen(&node.rect) else {
                 continue;
             };
@@ -319,9 +493,10 @@ fn graph_frame() -> Option<GraphFrame> {
         }
         let mut edges = Vec::new();
         for edge in viewport.visible_edges(&canvas) {
-            let from = positions.iter().find(|(id, _)| id == &edge.from);
-            let to = positions.iter().find(|(id, _)| id == &edge.to);
-            let (Some((_, from)), Some((_, to))) = (from, to) else {
+            let Some((_, from)) = positions.iter().find(|(id, _)| id == &edge.from) else {
+                continue;
+            };
+            let Some((_, to)) = positions.iter().find(|(id, _)| id == &edge.to) else {
                 continue;
             };
             let (sx, sy) = (from.x + from.w, from.y + from.h / 2);
@@ -557,6 +732,7 @@ impl ScreenWidget for GraphWidget {
                     };
                     state.client.apply(intent);
                     state.relayout();
+                    state.invalidate();
                 });
                 true
             }
@@ -618,31 +794,6 @@ fn rect_of(rect: [f32; 4]) -> Rect {
     )
 }
 
-/// Wrap plain text at `max` characters, keeping words whole when one fits.
-fn wrap_chars(text: &str, max: usize) -> Vec<String> {
-    let max = max.max(8);
-    let mut lines = Vec::new();
-    let mut current = String::new();
-    for word in text.split_whitespace() {
-        if current.is_empty() {
-            current.push_str(word);
-        } else if current.chars().count() + 1 + word.chars().count() <= max {
-            current.push(' ');
-            current.push_str(word);
-        } else {
-            lines.push(std::mem::take(&mut current));
-            current.push_str(word);
-        }
-    }
-    if !current.is_empty() {
-        lines.push(current);
-    }
-    if lines.is_empty() {
-        lines.push(String::new());
-    }
-    lines
-}
-
 fn button_face(draw: &mut dyn DrawContext, rect: [f32; 4], label: &str, enabled: bool) {
     let fill = if enabled { 0xFF3A6B3A } else { 0xFF3A3A3A };
     let border = if enabled { 0xFF6FD87A } else { 0xFF5A5A5A };
@@ -661,34 +812,32 @@ fn button_face(draw: &mut dyn DrawContext, rect: [f32; 4], label: &str, enabled:
     );
 }
 
-/// Paint one detail panel frame from the core view model and layout.
-fn paint_detail(draw: &mut dyn DrawContext, detail: &QuestDetailView, layout: &DetailLayout) {
-    let panel = [
-        layout.panel.x as f32,
-        layout.panel.y as f32,
-        layout.panel.w as f32,
-        layout.panel.h as f32,
-    ];
+/// Paint one detail panel frame: the panel, its header and the scrolling content.
+///
+/// The content is drawn through a `ScrollPanel`, so the vanilla scrollbar, the clip and the
+/// scroll offset come from the widget while the row geometry still comes from `crate::ui`.
+fn paint_detail(
+    host: &dyn ClientHost,
+    draw: &mut dyn DrawContext,
+    detail: &QuestDetailView,
+    layout: &DetailLayout,
+    scroll: i32,
+) {
+    let panel = frect(&layout.panel);
     draw.draw_menu_background_with_piping(panel, false, true);
 
-    let header = [
-        layout.header.x as f32,
-        layout.header.y as f32,
-        layout.header.w as f32,
-        layout.header.h as f32,
-    ];
-    let title = short_title(&detail.title, layout.header.w as f32);
-    draw.text(&title, [header[0], header[1]], 0xFFFF_FFFF, true);
-    let badge = detail.visual.label();
-    let badge_x = header[0] + draw.text_width(&title) + 6.0;
-    draw.text(badge, [badge_x, header[1] + 2.0], 0xFFA0_C0E0, false);
+    let header = frect(&layout.header);
+    let title = short_title(&detail.title, header[2]);
+    let mut title_widget = StringWidget::new(header, Text::literal(title));
+    title_widget.render(host, draw, [0.0; 2], false, false, 0.0);
 
-    let close = [
-        layout.close.x as f32,
-        layout.close.y as f32,
-        layout.close.w as f32,
-        layout.close.h as f32,
-    ];
+    let badge_text = detail.visual.label();
+    let badge_x = header[0] + draw.text_width(&short_title(&detail.title, header[2])) + 6.0;
+    let badge = [badge_x, header[1] + 2.0, (header[2] - 100.0).max(1.0), 9.0];
+    let mut badge_widget = StringWidget::new(badge, Text::literal(badge_text)).color(0xFFA0_C0E0);
+    badge_widget.render(host, draw, [0.0; 2], false, false, 0.0);
+
+    let close = frect(&layout.close);
     draw.fill(close, 0xFF7A2E2E);
     let close_w = draw.text_width("x");
     draw.text(
@@ -698,92 +847,105 @@ fn paint_detail(draw: &mut dyn DrawContext, detail: &QuestDetailView, layout: &D
         false,
     );
 
-    let content = [
-        layout.content.x as f32,
-        layout.content.y as f32,
-        layout.content.w as f32,
-        layout.content.h as f32,
-    ];
-    let chars = ((layout.content.w - 16).max(8) / 6) as usize;
-    let _ = draw.with_scissor(content, &mut |scoped| {
-        for row in &layout.rows {
-            if !row.rect.intersects(&layout.content) {
-                continue;
-            }
-            let x = row.rect.x as f32 + 4.0;
-            let y = row.rect.y as f32 + 3.0;
-            match row.kind {
-                DetailRowKind::Description => {
-                    let lines = wrap_chars(&detail.description, chars);
-                    for (index, line) in lines.iter().enumerate() {
-                        let line_y = y + index as f32 * 10.0;
-                        if line_y + 8.0 < content[1] || line_y > content[1] + content[3] {
+    let content = frect(&layout.content);
+    let rows = layout.rows.clone();
+    let detail_text = detail.clone();
+    let content_height = (layout.max_scroll as f32 + content[3]).max(content[3]);
+    let mut scroll_panel = ScrollPanel::new(content, content_height).content(
+        move |scoped: &mut dyn DrawContext, _viewport: [f32; 4]| {
+            let detail = &detail_text;
+            for row in &rows {
+                let x = row.rect.x as f32 + 4.0;
+                let y = row.rect.y as f32 + 3.0;
+                match row.kind {
+                    DetailRowKind::Description => {
+                        // Painted after the panel, where the borrowed host is in reach.
+                    }
+                    DetailRowKind::TasksHeader => {
+                        scoped.text("Tasks", [x, y], 0xFFFF_D24A, true);
+                    }
+                    DetailRowKind::Task(index) => {
+                        let Some(task) = detail.tasks.get(index) else {
+                            continue;
+                        };
+                        if task.can_check {
+                            // The mounted `Checkbox` paints the box and its label.
                             continue;
                         }
-                        scoped.text(line, [x, line_y], 0xFFD0_D0D0, false);
+                        let label = format!("{}  {}/{}", task.label, task.current, task.required);
+                        scoped.text(
+                            &short_title(&label, row.rect.w as f32 - 8.0),
+                            [x, y],
+                            if task.done { 0xFF8FD18F } else { 0xFFE0_E0E0 },
+                            false,
+                        );
+                    }
+                    DetailRowKind::RewardsHeader => {
+                        scoped.text("Rewards", [x, y], 0xFFFF_D24A, true);
+                    }
+                    DetailRowKind::Reward(index) => {
+                        let Some(reward) = detail.rewards.get(index) else {
+                            continue;
+                        };
+                        let suffix = if reward.claimed { " (claimed)" } else { "" };
+                        let label = format!("- {}{suffix}", reward.label);
+                        scoped.text(
+                            &short_title(&label, row.rect.w as f32 - 8.0),
+                            [x, y],
+                            if reward.claimed {
+                                0xFF9A9A9A
+                            } else {
+                                0xFFE0_E0E0
+                            },
+                            false,
+                        );
+                    }
+                    DetailRowKind::Choice { reward, option } => {
+                        let Some(entry) = detail.rewards.get(reward) else {
+                            continue;
+                        };
+                        let Some(label) = entry.options.get(option) else {
+                            continue;
+                        };
+                        let mark = if detail.selected_choice == Some(option) {
+                            "(o)"
+                        } else {
+                            "( )"
+                        };
+                        scoped.text(&format!("{mark} {label}"), [x, y], 0xFFE0_E0E0, false);
+                    }
+                    DetailRowKind::Detect => {
+                        button_face(scoped, frect(&row.rect), "Detect", detail.can_detect);
+                    }
+                    DetailRowKind::Claim => {
+                        button_face(scoped, frect(&row.rect), "Claim", detail.can_claim);
                     }
                 }
-                DetailRowKind::TasksHeader => {
-                    scoped.text("Tasks", [x, y], 0xFFFF_D24A, true);
-                }
-                DetailRowKind::Task(index) => {
-                    let Some(task) = detail.tasks.get(index) else {
-                        continue;
-                    };
-                    let mark = if task.done { "[x]" } else { "[ ]" };
-                    let label =
-                        format!("{mark} {}  {}/{}", task.label, task.current, task.required);
-                    let color = if task.done { 0xFF8FD18F } else { 0xFFE0_E0E0 };
-                    scoped.text(
-                        &short_title(&label, row.rect.w as f32 - 8.0),
-                        [x, y],
-                        color,
-                        false,
-                    );
-                }
-                DetailRowKind::RewardsHeader => {
-                    scoped.text("Rewards", [x, y], 0xFFFF_D24A, true);
-                }
-                DetailRowKind::Reward(index) => {
-                    let Some(reward) = detail.rewards.get(index) else {
-                        continue;
-                    };
-                    let suffix = if reward.claimed { " (claimed)" } else { "" };
-                    let label = format!("- {}{suffix}", reward.label);
-                    scoped.text(
-                        &short_title(&label, row.rect.w as f32 - 8.0),
-                        [x, y],
-                        if reward.claimed {
-                            0xFF9A9A9A
-                        } else {
-                            0xFFE0_E0E0
-                        },
-                        false,
-                    );
-                }
-                DetailRowKind::Choice { reward, option } => {
-                    let Some(entry) = detail.rewards.get(reward) else {
-                        continue;
-                    };
-                    let Some(label) = entry.options.get(option) else {
-                        continue;
-                    };
-                    let mark = if detail.selected_choice == Some(option) {
-                        "(o)"
-                    } else {
-                        "( )"
-                    };
-                    scoped.text(&format!("{mark} {label}"), [x, y], 0xFFE0_E0E0, false);
-                }
-                DetailRowKind::Detect => {
-                    button_face(scoped, frect(&row.rect), "Detect", detail.can_detect);
-                }
-                DetailRowKind::Claim => {
-                    button_face(scoped, frect(&row.rect), "Claim", detail.can_claim);
-                }
             }
+        },
+    );
+    scroll_panel.set_scroll(scroll as f32);
+    scroll_panel.render(host, draw, [0.0; 2], false, false, 0.0);
+
+    // The wrapped description is a `MultiLineTextWidget`, drawn over the panel's clip with the
+    // host in reach. Its row's height decides how many lines are kept.
+    if let Some(row) = layout
+        .rows
+        .iter()
+        .find(|row| row.kind == DetailRowKind::Description)
+    {
+        let rect = frect(&row.rect);
+        if row.rect.intersects(&layout.content) {
+            let max_rows = (row.rect.h / 10).max(1) as usize;
+            let mut widget =
+                MultiLineTextWidget::new(rect, Text::literal(detail.description.clone()))
+                    .color(0xFFD0_D0D0)
+                    .max_rows(max_rows);
+            let _ = draw.with_scissor(content, &mut |scoped| {
+                widget.render(host, scoped, [0.0; 2], false, false, 0.0);
+            });
         }
-    });
+    }
 }
 
 /// The selected quest's detail panel: description, tasks, rewards and actions.
@@ -805,7 +967,7 @@ impl ScreenWidget for DetailWidget {
 
     fn render(
         &mut self,
-        _host: &dyn ClientHost,
+        host: &dyn ClientHost,
         draw: &mut dyn DrawContext,
         _mouse: [f32; 2],
         _hovered: bool,
@@ -819,7 +981,7 @@ impl ScreenWidget for DetailWidget {
             let panel = rect_of(state.detail_rect);
             let layout = detail_layout(&detail, panel, state.detail_scroll);
             state.detail_scroll = layout.scroll;
-            paint_detail(draw, &detail, &layout);
+            paint_detail(host, draw, &detail, &layout, state.detail_scroll);
         });
     }
 
@@ -846,6 +1008,15 @@ impl ScreenWidget for DetailWidget {
             let detail = state.client.detail()?;
             let layout = detail_layout(&detail, panel, state.detail_scroll);
             let action = detail_action_at(&layout, point)?;
+            // A completed checkbox task is disabled; the click belongs to nothing.
+            if let DetailAction::CheckTask { task, .. } = &action
+                && detail
+                    .tasks
+                    .get(*task as usize)
+                    .is_some_and(|task| task.done)
+            {
+                return Some(Vec::new());
+            }
             let effects = state.client.apply(intent_for(action));
             state.relayout();
             Some(effects)
@@ -884,38 +1055,516 @@ impl ScreenWidget for DetailWidget {
     }
 }
 
-/// Mount the sidebar's chapter buttons; the caller owns the widget list lifetime.
-fn mount_chapters(
-    widgets: &mut dyn ScreenWidgets,
-    layout: &Layout,
-    labels: &[String],
-) -> Vec<ScreenWidgetId> {
-    let rows = visible_rows(layout);
-    labels
+/// A checkbox task's screen row, as the mounted checkbox needs it.
+fn task_row(data: &MountedRows, index: usize) -> Option<[f32; 4]> {
+    data.rows
         .iter()
-        .take(rows)
-        .enumerate()
-        .map(|(index, label)| {
-            let rect = [
-                layout.list[0],
-                layout.list[1] + index as f32 * 20.0,
-                layout.list[2] - 8.0,
-                20.0,
-            ];
-            widgets.add_button(Button::new(
-                rect,
-                Text::literal(label.clone()),
-                move |state, _host| {
-                    let _ = with_state(|screen| {
-                        screen.client.select_chapter(index);
-                        screen.shown_revision = screen.client.revision;
-                        screen.relayout();
+        .find(|(task, _)| *task == index)
+        .map(|(_, rect)| *rect)
+}
+
+/// The task rows of one detail frame, clipped to the content band.
+struct MountedRows {
+    rows: Vec<(usize, [f32; 4])>,
+    content: [f32; 4],
+}
+
+impl MountedRows {
+    fn visible(&self, rect: [f32; 4]) -> bool {
+        let row = Rect::new(
+            rect[0] as i32,
+            rect[1] as i32,
+            rect[2].max(1.0) as i32,
+            rect[3].max(1.0) as i32,
+        );
+        row.intersects(&rect_of(self.content))
+    }
+}
+
+/// The task rows of `detail` after scrolling, for the mounted checkboxes.
+fn task_rows(detail: &QuestDetailView, panel: Rect, scroll: i32) -> MountedRows {
+    let layout = detail_layout(detail, panel, scroll);
+    let mut rows = Vec::new();
+    for row in &layout.rows {
+        if let DetailRowKind::Task(index) = row.kind {
+            rows.push((index, frect(&row.rect)));
+        }
+    }
+    MountedRows {
+        rows,
+        content: frect(&layout.content),
+    }
+}
+
+/// Build the widget tree for one `MountData` snapshot.
+fn mount(widgets: &mut dyn ScreenWidgets, data: &MountData) -> Mounted {
+    let mut mounted = Mounted::default();
+    let layout = &data.layout;
+
+    let top = |widgets: &mut dyn ScreenWidgets, mounted: &mut Mounted| {
+        if data.tab == Tab::Quests {
+            let search = TextField::new(layout.search, 64)
+                .value(data.search.clone())
+                .hint(Text::literal("Search quests"))
+                .on_change(|value, _host| {
+                    with_state(|state| {
+                        state.client.set_search(value);
                     });
-                    state.label_text_color = Some(0xFFFF_FFFF);
+                });
+            mounted.owned.push(widgets.add_text_field(search));
+
+            let values = FILTER_LABELS
+                .iter()
+                .map(|label| Text::literal(*label))
+                .collect::<Vec<_>>();
+            let mut filter = CycleButton::new(layout.filter, values).on_change(|index, _host| {
+                with_state(|state| {
+                    state.client.set_filter(index);
+                });
+            });
+            filter.set_index(data.filter.min(FILTER_LABELS.len() - 1));
+            let id = widgets.add_widget(Box::new(filter));
+            mounted.owned.push(id);
+            mounted.filter = Some(id);
+
+            mounted.owned.push(widgets.add_button(Button::new(
+                layout.fit,
+                Text::literal("Fit"),
+                |_button, _host| {
+                    with_state(|state| {
+                        state.client.apply(UiIntent::FitChapter);
+                    });
                 },
+            )));
+            mounted.owned.push(widgets.add_button(Button::new(
+                layout.detect,
+                Text::literal("Detect"),
+                |_button, host| {
+                    let effects = with_state(|state| {
+                        state.client.apply(UiIntent::RequestDetect { quest: None })
+                    })
+                    .unwrap_or_default();
+                    send_effects(host, effects);
+                },
+            )));
+            mounted.owned.push(widgets.add_button(Button::new(
+                layout.claim_all,
+                Text::literal("Claim all"),
+                |_button, host| {
+                    let effects = with_state(|state| state.client.apply(UiIntent::ClaimAll))
+                        .unwrap_or_default();
+                    send_effects(host, effects);
+                },
+            )));
+        }
+
+        mounted.owned.push(widgets.add_button(Button::new(
+            layout.party,
+            Text::literal(match data.tab {
+                Tab::Quests => "Party",
+                Tab::Party => "Quests",
+            }),
+            |_button, _host| {
+                with_state(|state| {
+                    let tab = match state.tab {
+                        Tab::Quests => Tab::Party,
+                        Tab::Party => Tab::Quests,
+                    };
+                    state.set_tab(tab);
+                });
+            },
+        )));
+        mounted.owned.push(widgets.add_button(Button::new(
+            layout.close,
+            Text::literal("Close"),
+            |_button, host| {
+                host.mod_screen_close(MOD_ID);
+            },
+        )));
+    };
+    top(widgets, &mut mounted);
+
+    if data.tab == Tab::Party {
+        mount_party(widgets, data, &mut mounted);
+        return mounted;
+    }
+
+    // The canvas and the detail frame come first: the checkboxes below draw on top of them.
+    mounted
+        .owned
+        .push(widgets.add_widget(Box::new(GraphWidget)));
+    mounted
+        .owned
+        .push(widgets.add_widget(Box::new(DetailWidget)));
+
+    // The chapter sidebar: a real vanilla selection list with its own wheel, drag and keys.
+    if data.labels.is_empty() {
+        // Nothing to list; the empty state is painted by `on_render`.
+    } else {
+        let entries = data
+            .labels
+            .iter()
+            .map(|label| Text::literal(short_title(label, layout.list[2] - 12.0)))
+            .collect::<Vec<_>>();
+        let mut list = SelectionList::new(layout.list, entries, LIST_ROW).row_height(LIST_ROW);
+        if let Some(active) = data.active_chapter {
+            list.set_selected(Some(active));
+        }
+        let list = list.on_select(|index, _host| {
+            with_state(|state| {
+                state.client.select_chapter(index);
+                state.relayout();
+            });
+        });
+        mounted.owned.push(widgets.add_widget(Box::new(list)));
+    }
+
+    // The task checkboxes sit over the detail panel's rows, on top of the custom frame.
+    mounted.tasks = vec![None; data.detail.as_ref().map_or(0, |detail| detail.tasks.len())];
+    if let Some(detail) = &data.detail {
+        for (index, task) in detail.tasks.iter().enumerate() {
+            if !task.can_check {
+                continue;
+            }
+            let Some(rect) = task_row(
+                &MountedRows {
+                    rows: data.detail_rows.clone(),
+                    content: data.detail_content,
+                },
+                index,
+            ) else {
+                continue;
+            };
+            let quest = detail.quest.clone();
+            let task_index = task.index;
+            let done = task.done;
+            let label = format!("{}  {}/{}", task.label, task.current, task.required);
+            let checkbox = Checkbox::new(rect, Text::literal(label), done)
+                .active(!done)
+                .on_change(move |_checked, host| {
+                    let effects = with_state(|state| {
+                        state.client.apply(UiIntent::ToggleCheckbox {
+                            quest: quest.clone(),
+                            task: task_index,
+                        })
+                    })
+                    .unwrap_or_default();
+                    send_effects(host, effects);
+                });
+            mounted.tasks[index] = Some(widgets.add_widget(Box::new(checkbox)));
+        }
+    }
+
+    mounted
+}
+
+/// Mount the party page for one snapshot.
+fn mount_party(widgets: &mut dyn ScreenWidgets, data: &MountData, mounted: &mut Mounted) {
+    let layout = &data.party;
+
+    let header = match &data.party_view {
+        Some(party) => {
+            let name = party
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("Party {}", party.id));
+            format!(
+                "{} — {} of {}",
+                short_title(&name, layout.header[2] - 4.0),
+                if party.is_leader { "leader" } else { "member" },
+                party.members.len()
+            )
+        }
+        None => "Not in a party".to_owned(),
+    };
+    mounted
+        .owned
+        .push(widgets.add_widget(Box::new(StringWidget::new(
+            layout.header,
+            Text::literal(header),
+        ))));
+
+    let status = match &data.party_view {
+        Some(party) => format!(
+            "{} invited · {} quest(s) shared complete",
+            party.invites.len(),
+            party.completed.len()
+        ),
+        None if data.invites.is_empty() => "Create a party, or wait for an invitation.".to_owned(),
+        None => format!(
+            "{} invitation(s) waiting — select one and accept it.",
+            data.invites.len()
+        ),
+    };
+    mounted.owned.push(
+        widgets.add_widget(Box::new(
+            StringWidget::new(
+                layout.status,
+                Text::literal(short_title(&status, layout.status[2] - 4.0)),
+            )
+            .color(0xFFA0_A0A0),
+        )),
+    );
+
+    if let Some(party) = &data.party_view {
+        let entries = party
+            .members
+            .iter()
+            .map(|member| {
+                Text::literal(short_title(
+                    &format!(
+                        "{}{}{}",
+                        if member.leader { "* " } else { "" },
+                        member.player,
+                        if member.online { "" } else { " (offline)" }
+                    ),
+                    layout.list[2] - 12.0,
+                ))
+            })
+            .collect::<Vec<_>>();
+        let mut list = SelectionList::new(layout.list, entries, LIST_ROW).row_height(LIST_ROW);
+        list.set_selected(data.member_sel.filter(|index| *index < party.members.len()));
+        let list = list.on_select(|index, _host| {
+            with_state(|state| state.member_sel = Some(index));
+        });
+        mounted.owned.push(widgets.add_widget(Box::new(list)));
+
+        let target = TextField::new(layout.field, 32)
+            .value(data.party_player.clone())
+            .hint(Text::literal("Player name"))
+            .on_change(|value, _host| {
+                with_state(|state| state.party_player = value.to_owned());
+            });
+        mounted.owned.push(widgets.add_text_field(target));
+
+        let invite = widgets.add_button(Button::new(
+            layout.primary,
+            Text::literal("Invite"),
+            |_button, host| {
+                let player = with_state(|state| {
+                    let name = state.party_player.trim().to_owned();
+                    name
+                })
+                .unwrap_or_default();
+                if player.is_empty() {
+                    return;
+                }
+                if let Ok(player) = PlayerId::new(player) {
+                    party_action(host, PartyAction::Invite { player });
+                    with_state(|state| state.party_player.clear());
+                }
+            },
+        ));
+        widgets.set_active(invite, party.is_leader);
+        mounted.owned.push(invite);
+
+        mounted.owned.push(widgets.add_button(Button::new(
+            layout.secondary,
+            Text::literal("Leave"),
+            |_button, host| {
+                party_action(host, PartyAction::Leave);
+            },
+        )));
+
+        let can_kick = data
+            .member_sel
+            .and_then(|index| party.members.get(index))
+            .is_some_and(|member| member.can_kick);
+        let kick = widgets.add_button(Button::new(
+            layout.tertiary,
+            Text::literal("Kick"),
+            |_button, host| {
+                let member = with_state(|state| {
+                    let index = state.member_sel?;
+                    state
+                        .client
+                        .party_view
+                        .as_ref()?
+                        .members
+                        .get(index)
+                        .map(|member| member.player.clone())
+                })
+                .flatten();
+                if let Some(player) = member {
+                    party_action(host, PartyAction::Kick { player });
+                }
+            },
+        ));
+        widgets.set_active(kick, can_kick);
+        mounted.owned.push(kick);
+        return;
+    }
+
+    // No party: create one, or answer the invitations received.
+    let name = TextField::new(layout.field, 32)
+        .value(data.party_name.clone())
+        .hint(Text::literal("Group name"))
+        .on_change(|value, _host| {
+            with_state(|state| state.party_name = value.to_owned());
+        });
+    mounted.owned.push(widgets.add_text_field(name));
+
+    mounted.owned.push(widgets.add_button(Button::new(
+        layout.primary,
+        Text::literal("Create"),
+        |_button, host| {
+            let name = with_state(|state| state.party_name.trim().to_owned()).unwrap_or_default();
+            party_action(
+                host,
+                PartyAction::Create {
+                    policy: crate::party::RewardPolicy::PerPlayer,
+                },
+            );
+            // The protocol creates unnamed parties; the field renames it in the same breath.
+            if !name.is_empty() {
+                party_action(host, PartyAction::Rename { name });
+            }
+            with_state(|state| state.party_name.clear());
+        },
+    )));
+
+    if data.invites.is_empty() {
+        return;
+    }
+
+    let entries = data
+        .invites
+        .iter()
+        .map(|invite| {
+            Text::literal(short_title(
+                &match &invite.name {
+                    Some(name) => format!("{name} — leader {}", invite.leader),
+                    None => format!("Party {} — leader {}", invite.party.get(), invite.leader),
+                },
+                layout.list[2] - 12.0,
             ))
         })
-        .collect()
+        .collect::<Vec<_>>();
+    let mut list = SelectionList::new(layout.list, entries, LIST_ROW).row_height(LIST_ROW);
+    list.set_selected(
+        data.invite_sel
+            .filter(|index| *index < data.invites.len())
+            .or(Some(0)),
+    );
+    let list = list.on_select(|index, _host| {
+        with_state(|state| state.invite_sel = Some(index));
+    });
+    mounted.owned.push(widgets.add_widget(Box::new(list)));
+
+    mounted.owned.push(widgets.add_button(Button::new(
+        layout.secondary,
+        Text::literal("Accept"),
+        |_button, host| {
+            // A row picked in the list joins that party; the default accepts the newest invite.
+            let picked =
+                with_state(|state| (selected_invite_party(state), state.invite_sel.is_some()))
+                    .unwrap_or((None, false));
+            match picked {
+                (Some(party), true) => party_action(host, PartyAction::Join { party }),
+                _ => party_action(host, PartyAction::Accept),
+            }
+        },
+    )));
+    mounted.owned.push(widgets.add_button(Button::new(
+        layout.tertiary,
+        Text::literal("Decline"),
+        |_button, host| {
+            let party = with_state(selected_invite_party).flatten();
+            if let Some(party) = party {
+                party_action(host, PartyAction::Decline { party });
+            }
+        },
+    )));
+}
+
+/// The party id of the invitation the party page has selected.
+fn selected_invite_party(state: &mut ScreenState) -> Option<u64> {
+    let index = state.invite_sel.or(Some(0))?;
+    state
+        .client
+        .party_invites
+        .get(index)
+        .map(|invite| invite.party.get())
+}
+
+/// Remove every widget the previous mount owned, and mount the current tree.
+fn remount(host: &mut dyn ClientHost) {
+    let Some(data) = with_state(|state| {
+        state.relayout();
+        let rows = state
+            .client
+            .detail()
+            .map(|detail| task_rows(&detail, rect_of(state.detail_rect), state.detail_scroll))
+            .unwrap_or(MountedRows {
+                rows: Vec::new(),
+                content: [0.0; 4],
+            });
+        MountData {
+            tab: state.tab,
+            layout: state.layout,
+            party: party_layout(&state.layout),
+            search: state.client.ui.filter.text.clone(),
+            filter: state.client.filter_index(),
+            labels: state.client.chapter_labels(),
+            active_chapter: state.client.active_chapter_index(),
+            detail: state.client.detail(),
+            detail_rows: rows.rows,
+            detail_content: rows.content,
+            party_view: state.client.party_view.clone(),
+            invites: state.client.party_invites.clone(),
+            party_name: state.party_name.clone(),
+            party_player: state.party_player.clone(),
+            member_sel: state.member_sel,
+            invite_sel: state.invite_sel,
+        }
+    }) else {
+        return;
+    };
+
+    let Some(widgets) = host.screen_widgets() else {
+        return;
+    };
+    let previous = with_state(|state| std::mem::take(&mut state.mounted)).unwrap_or_default();
+    for id in previous.owned {
+        widgets.remove(id);
+    }
+    let mounted = mount(widgets, &data);
+    let epoch = with_state(|state| {
+        state.shown_revision = state.client.revision;
+        state.mounted = mounted;
+        state.mounted_epoch = state.epoch;
+    });
+    let _ = epoch;
+}
+
+/// Move and hide the task checkboxes so they follow the scrolled detail rows.
+fn sync_task_rows(host: &mut dyn ClientHost) {
+    let Some((tasks, rows)) = with_state(|state| {
+        if state.tab != Tab::Quests || state.mounted.tasks.is_empty() {
+            return None;
+        }
+        let detail = state.client.detail()?;
+        let rows = task_rows(&detail, rect_of(state.detail_rect), state.detail_scroll);
+        Some((state.mounted.tasks.clone(), rows))
+    })
+    .flatten() else {
+        return;
+    };
+    let Some(widgets) = host.screen_widgets() else {
+        return;
+    };
+    for (index, id) in tasks.iter().enumerate() {
+        let Some(id) = id else { continue };
+        match task_row(&rows, index).filter(|rect| rows.visible(*rect)) {
+            Some(rect) => {
+                widgets.set_bounds(*id, rect);
+                widgets.set_visible(*id, true);
+            }
+            None => {
+                widgets.set_visible(*id, false);
+            }
+        }
+    }
 }
 
 /// Mount the screen's widgets. Called from `screen_init_post` for this mod's own screen and on
@@ -928,104 +1577,44 @@ pub fn on_screen_init(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>
     let layout = layout(width, height);
     let _ = host;
 
-    let Some((search_text, filter, labels)) = with_state(|state| {
+    let Some(data) = with_state(|state| {
         state.layout = layout;
         state.relayout();
-        state.chapter_ids.clear();
-        (
-            state.client.ui.filter.text.clone(),
-            state.client.filter_index(),
-            state.client.chapter_labels(),
-        )
+        let rows = state
+            .client
+            .detail()
+            .map(|detail| task_rows(&detail, rect_of(state.detail_rect), state.detail_scroll))
+            .unwrap_or(MountedRows {
+                rows: Vec::new(),
+                content: [0.0; 4],
+            });
+        MountData {
+            tab: state.tab,
+            layout,
+            party: party_layout(&layout),
+            search: state.client.ui.filter.text.clone(),
+            filter: state.client.filter_index(),
+            labels: state.client.chapter_labels(),
+            active_chapter: state.client.active_chapter_index(),
+            detail: state.client.detail(),
+            detail_rows: rows.rows,
+            detail_content: rows.content,
+            party_view: state.client.party_view.clone(),
+            invites: state.client.party_invites.clone(),
+            party_name: state.party_name.clone(),
+            party_player: state.party_player.clone(),
+            member_sel: state.member_sel,
+            invite_sel: state.invite_sel,
+        }
     }) else {
         return;
     };
 
-    let search = TextField::new(layout.search, 64)
-        .value(search_text)
-        .hint(Text::literal("Search quests"))
-        .on_change(|value, _host| {
-            with_state(|state| {
-                state.client.set_search(value);
-                state.shown_revision = state.client.revision;
-            });
-        });
-    event.widgets.add_text_field(search);
-
-    let filter_button = Button::new(
-        layout.filter,
-        Text::literal(FILTER_LABELS[filter.min(FILTER_LABELS.len() - 1)]),
-        |state, _host| {
-            let index = with_state(|screen| {
-                let index = (screen.client.filter_index() + 1) % FILTER_LABELS.len();
-                screen.client.set_filter(index);
-                screen.shown_revision = screen.client.revision;
-                index
-            })
-            .unwrap_or(0);
-            state.message = Text::literal(FILTER_LABELS[index.min(FILTER_LABELS.len() - 1)]);
-        },
-    );
-    let filter_id = event.widgets.add_button(filter_button);
-
-    event.widgets.add_button(Button::new(
-        layout.fit,
-        Text::literal("Fit"),
-        |_button, _host| {
-            with_state(|state| {
-                state.client.apply(UiIntent::FitChapter);
-            });
-        },
-    ));
-    event.widgets.add_button(Button::new(
-        layout.detect,
-        Text::literal("Detect"),
-        |_button, host| {
-            let effects =
-                with_state(|state| state.client.apply(UiIntent::RequestDetect { quest: None }))
-                    .unwrap_or_default();
-            send_effects(host, effects);
-        },
-    ));
-    event.widgets.add_button(Button::new(
-        layout.claim_all,
-        Text::literal("Claim all"),
-        |_button, host| {
-            let effects =
-                with_state(|state| state.client.apply(UiIntent::ClaimAll)).unwrap_or_default();
-            send_effects(host, effects);
-        },
-    ));
-    event.widgets.add_button(Button::new(
-        layout.party,
-        Text::literal("Party"),
-        |_button, _host| {
-            with_state(|state| {
-                state.tab = match state.tab {
-                    Tab::Quests => Tab::Party,
-                    Tab::Party => Tab::Quests,
-                };
-                state.relayout();
-            });
-        },
-    ));
-    event.widgets.add_button(Button::new(
-        layout.close,
-        Text::literal("Close"),
-        |_button, host| {
-            host.mod_screen_close(MOD_ID);
-        },
-    ));
-
-    let chapter_ids = mount_chapters(event.widgets, &layout, &labels);
-    let graph_id = event.widgets.add_widget(Box::new(GraphWidget));
-    let detail_id = event.widgets.add_widget(Box::new(DetailWidget));
+    let mounted = mount(event.widgets, &data);
     with_state(|state| {
-        state.chapter_ids = chapter_ids;
-        state.filter_id = Some(filter_id);
-        state.graph_id = Some(graph_id);
-        state.detail_id = Some(detail_id);
+        state.mounted = mounted;
         state.shown_revision = state.client.revision;
+        state.mounted_epoch = state.epoch;
     });
 }
 
@@ -1037,10 +1626,26 @@ pub fn on_background(draw: &mut dyn DrawContext, screen: &mod_api::ScreenView<'_
     let [_, _, width, height] = screen.rect;
     let layout = layout(width, height);
     draw.draw_menu_background_with_piping(layout.panel, false, true);
-    draw.draw_menu_background_with_piping(layout.list, false, true);
+    let tab = with_state(|state| state.tab).unwrap_or_default();
+    if tab == Tab::Quests {
+        draw.draw_menu_background_with_piping(layout.list, false, true);
+    }
 }
 
-/// Draw the header, the waiting state, the party page and the graph tooltip.
+struct Paint {
+    synced: bool,
+    title: String,
+    status: String,
+    tab: Tab,
+    error: Option<String>,
+    tooltip: Option<(String, String, u32, u32)>,
+    tooltip_at: (i32, i32),
+    body: [f32; 4],
+    list: [f32; 4],
+    empty: Option<String>,
+}
+
+/// Draw the header, the waiting state, the empty states and the graph tooltip.
 pub fn on_render(event: &mut ScreenRenderPostEvent<'_>) {
     if event.screen.mod_screen != Some(MOD_ID) {
         return;
@@ -1056,20 +1661,6 @@ pub fn on_render(event: &mut ScreenRenderPostEvent<'_>) {
             title: state.client.active_chapter_title().to_owned(),
             status: state.client.sync_status(),
             tab: state.tab,
-            party: state
-                .client
-                .party
-                .as_ref()
-                .map(|party| {
-                    format!(
-                        "{} · leader {} · {} member(s) · {} completed",
-                        party.name.as_deref().unwrap_or("Party"),
-                        party.leader,
-                        party.members.len(),
-                        party.completed.len()
-                    )
-                })
-                .unwrap_or_else(|| "no party".to_owned()),
             error: state
                 .client
                 .error
@@ -1089,6 +1680,33 @@ pub fn on_render(event: &mut ScreenRenderPostEvent<'_>) {
             }),
             tooltip_at: state.tooltip_at,
             body: state.graph_rect,
+            list: state.layout.list,
+            empty: if state.tab != Tab::Quests {
+                None
+            } else if !state.client.synced() {
+                None
+            } else if state.client.chapters().is_empty() {
+                Some("This quest book has no chapters.".to_owned())
+            } else if state
+                .client
+                .chapters()
+                .iter()
+                .all(|chapter| chapter.total == 0)
+            {
+                Some("This quest book has no quests.".to_owned())
+            } else if state
+                .client
+                .canvas()
+                .is_some_and(|canvas| state.client.ui.filter.apply(&canvas).is_empty())
+            {
+                Some(if state.client.filtered() {
+                    "No quest matches the filter or the search.".to_owned()
+                } else {
+                    "This chapter has no quests.".to_owned()
+                })
+            } else {
+                None
+            },
         }
     }) else {
         return;
@@ -1106,46 +1724,51 @@ pub fn on_render(event: &mut ScreenRenderPostEvent<'_>) {
         true,
     );
 
-    if !paint.synced {
+    if paint.tab == Tab::Quests {
+        if !paint.synced {
+            draw.text(
+                "The quest book is not synchronized yet — waiting for the server snapshot…",
+                [paint.body[0] + 8.0, paint.body[1] + 8.0],
+                0xFFFF_E0A0,
+                true,
+            );
+        } else {
+            draw.text(
+                &paint.title,
+                [paint.body[0] + 4.0, paint.body[1] + 4.0],
+                0xFFFF_FFFF,
+                true,
+            );
+            draw.text(
+                &paint.status,
+                [paint.body[0] + 4.0, paint.body[1] + 16.0],
+                0xFFA0_A0A0,
+                false,
+            );
+        }
+        if let Some(empty) = &paint.empty {
+            draw.text(
+                empty,
+                [paint.body[0] + 8.0, paint.body[1] + 34.0],
+                0xFFFF_E0A0,
+                true,
+            );
+        }
+    } else if paint.synced {
+        // The party page's own labels are mounted `StringWidget`s; this is the hint line only.
+        let hint = "Party actions use the same rules as /bq_user party.";
         draw.text(
-            "The quest book is not synchronized yet — waiting for the server snapshot…",
-            [paint.body[0] + 8.0, paint.body[1] + 8.0],
-            0xFFFF_E0A0,
-            true,
-        );
-    } else {
-        draw.text(
-            &paint.title,
-            [paint.body[0] + 4.0, paint.body[1] + 4.0],
-            0xFFFF_FFFF,
-            true,
-        );
-        draw.text(
-            &paint.status,
-            [paint.body[0] + 4.0, paint.body[1] + 16.0],
-            0xFFA0_A0A0,
+            short_title(hint, paint.body[2] - 8.0).as_str(),
+            [paint.body[0] + 8.0, paint.body[1] + paint.body[3] - 12.0],
+            0xFF808080,
             false,
         );
     }
-
-    if paint.tab == Tab::Party {
-        draw.text(
-            &paint.party,
-            [paint.body[0] + 8.0, paint.body[1] + 32.0],
-            0xFFFF_FFFF,
-            true,
-        );
-        draw.text(
-            "Party controls are read-only in Run 1.",
-            [paint.body[0] + 8.0, paint.body[1] + 48.0],
-            0xFFA0_A0A0,
-            false,
-        );
-    }
+    let _ = paint.list;
     if let Some(error) = &paint.error {
         draw.text(
             error,
-            [paint.body[0] + 8.0, paint.body[1] + 64.0],
+            [paint.body[0] + 8.0, paint.body[1] + 48.0],
             0xFFFF_8080,
             false,
         );
@@ -1168,63 +1791,24 @@ pub fn on_render(event: &mut ScreenRenderPostEvent<'_>) {
     }
 }
 
-struct Paint {
-    synced: bool,
-    title: String,
-    status: String,
-    tab: Tab,
-    party: String,
-    error: Option<String>,
-    tooltip: Option<(String, String, u32, u32)>,
-    tooltip_at: (i32, i32),
-    body: [f32; 4],
-}
-
-/// Per-tick work: request a missing snapshot, and rebuild the sidebar and the panes when a packet
-/// landed or the selection changed while the screen is open.
+/// Per-tick work: request a missing snapshot, learn the viewer, and rebuild the widget tree when
+/// a packet landed, the tab changed or the screen resized.
 pub fn on_tick(host: &mut dyn ClientHost) {
     if host.mod_screen() != Some(MOD_ID) {
         return;
     }
+    sync_viewer(host);
     request_snapshot(host);
 
-    let Some((layout, labels, revision, graph, detail)) = with_state(|state| {
+    let stale = with_state(|state| {
         state.relayout();
-        if state.shown_revision == state.client.revision {
-            return None;
-        }
-        Some((
-            state.layout,
-            state.client.chapter_labels(),
-            state.client.revision,
-            state.graph_rect,
-            state.detail_rect,
-        ))
+        state.mounted_epoch != state.epoch || state.shown_revision != state.client.revision
     })
-    .flatten() else {
-        return;
-    };
-
-    let Some(widgets) = host.screen_widgets() else {
-        return;
-    };
-    let previous = with_state(|state| std::mem::take(&mut state.chapter_ids)).unwrap_or_default();
-    for id in previous {
-        widgets.remove(id);
+    .unwrap_or(false);
+    if stale {
+        remount(host);
     }
-    let chapter_ids = mount_chapters(widgets, &layout, &labels);
-    let (graph_id, detail_id) =
-        with_state(|state| (state.graph_id, state.detail_id)).unwrap_or((None, None));
-    if let Some(id) = graph_id {
-        widgets.set_bounds(id, graph);
-    }
-    if let Some(id) = detail_id {
-        widgets.set_bounds(id, detail);
-    }
-    with_state(|state| {
-        state.chapter_ids = chapter_ids;
-        state.shown_revision = revision;
-    });
+    sync_task_rows(host);
 }
 
 #[cfg(test)]
@@ -1234,6 +1818,8 @@ mod tests {
     use crate::id::ChapterId;
     use crate::model::{Chapter, ItemRequirement, ItemStackSpec, Quest, QuestBook, Reward, Task};
     use crate::net::QuestSnapshotBook;
+    use crate::party::{PartyId, PartyInfo, PartyMemberInfo, RewardPolicy};
+    use std::collections::BTreeSet;
     use std::num::NonZeroU32;
 
     fn qid(value: &str) -> QuestId {
@@ -1301,6 +1887,34 @@ mod tests {
         client.set_viewport(Rect::new(10, 20, 400, 300));
         client.receive(snapshot(&book, &progress));
         client
+    }
+
+    fn state_with(client: ClientQuestState) -> ScreenState {
+        let mut state = ScreenState::new();
+        state.layout = layout(854.0, 480.0);
+        state.client = client;
+        state.relayout();
+        state
+    }
+
+    fn member(name: &str, leader: bool) -> PartyMemberInfo {
+        PartyMemberInfo {
+            player: PlayerId::new(name).expect("player"),
+            leader,
+            online: true,
+        }
+    }
+
+    fn party_info() -> PartyInfo {
+        PartyInfo {
+            id: PartyId::new(7).expect("party"),
+            name: Some("The Guild".to_owned()),
+            leader: PlayerId::new("ana").expect("player"),
+            policy: RewardPolicy::PerPlayer,
+            members: vec![member("ana", true), member("bob", false)],
+            invites: Vec::new(),
+            completed: Vec::new(),
+        }
     }
 
     #[test]
@@ -1431,5 +2045,255 @@ mod tests {
         assert_eq!(client.viewport().zoom, zoom);
         let detail = client.detail().expect("detail survives the snapshot");
         assert_eq!(detail.quest, qid("a"));
+    }
+
+    #[test]
+    fn the_filter_cycle_button_covers_every_preset() {
+        let values = FILTER_LABELS
+            .iter()
+            .map(|label| Text::literal(*label))
+            .collect::<Vec<_>>();
+        let mut button = CycleButton::new([0.0, 0.0, 96.0, 20.0], values);
+        for (index, label) in FILTER_LABELS.iter().enumerate() {
+            if index > 0 {
+                assert!(button.set_index(index));
+            }
+            assert_eq!(button.index(), index);
+            assert_eq!(button.value(), Some(&Text::literal(*label)));
+        }
+        // An out-of-range index is refused, so the button can never show a missing preset.
+        assert!(!button.set_index(FILTER_LABELS.len()));
+        assert_eq!(button.index(), FILTER_LABELS.len() - 1);
+    }
+
+    #[test]
+    fn the_chapter_selection_list_tracks_the_active_chapter() {
+        let labels = vec!["One".to_owned(), "Two".to_owned()];
+        let entries = labels
+            .iter()
+            .map(|label| Text::literal(label.clone()))
+            .collect::<Vec<_>>();
+        let mut list =
+            SelectionList::new([0.0, 0.0, 200.0, 120.0], entries, LIST_ROW).row_height(LIST_ROW);
+        assert_eq!(list.row_height_value(), LIST_ROW);
+        assert!(list.set_selected(Some(1)));
+        assert_eq!(list.selected(), Some(1));
+        // A row past the list's own length clears the selection instead of panicking.
+        list.set_selected(Some(9));
+        assert_eq!(list.selected(), None);
+    }
+
+    #[test]
+    fn escape_closes_the_detail_then_the_party_page() {
+        let mut state = state_with(synced_client());
+        state.client.apply(UiIntent::SelectQuest(qid("a")));
+        state.relayout();
+        assert!(state.client.detail().is_some());
+
+        state.set_tab(Tab::Party);
+        let epoch = state.epoch;
+        assert!(state.escape());
+        assert_eq!(state.tab, Tab::Quests);
+        assert!(state.epoch > epoch, "the switch asks for a remount");
+        // The camera and the selection survive the round trip.
+        assert!(state.client.detail().is_some());
+        let pan = state.client.viewport().pan;
+
+        assert!(state.escape());
+        assert!(state.client.detail().is_none());
+        assert_eq!(state.client.viewport().pan, pan);
+        // A third press has nothing left to close: the screen itself closes.
+        assert!(!state.escape());
+    }
+
+    #[test]
+    fn the_layout_fits_small_and_large_screens() {
+        for (width, height) in [(640.0, 360.0), (1920.0, 1080.0)] {
+            let l = layout(width, height);
+            let panel = Rect::new(
+                l.panel[0] as i32,
+                l.panel[1] as i32,
+                l.panel[2] as i32,
+                l.panel[3] as i32,
+            );
+            let inside = |rect: [f32; 4]| {
+                let r = Rect::new(
+                    rect[0].round() as i32,
+                    rect[1].round() as i32,
+                    rect[2].round() as i32,
+                    rect[3].round() as i32,
+                );
+                r.x >= panel.x && r.y >= panel.y && r.x + r.w <= panel.x + panel.w
+            };
+            for rect in [
+                l.search,
+                l.filter,
+                l.fit,
+                l.detect,
+                l.claim_all,
+                l.party,
+                l.close,
+                l.list,
+                l.body,
+            ] {
+                assert!(
+                    inside(rect),
+                    "{rect:?} escapes the panel at {width}x{height}"
+                );
+            }
+            // The top-bar controls never overlap at either size.
+            let mut bar = [
+                l.search,
+                l.filter,
+                l.fit,
+                l.detect,
+                l.claim_all,
+                l.party,
+                l.close,
+            ];
+            bar.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            for pair in bar.windows(2) {
+                assert!(
+                    pair[0][0] + pair[0][2] <= pair[1][0] + 0.01,
+                    "{:?} overlaps {:?} at {width}x{height}",
+                    pair[0],
+                    pair[1]
+                );
+            }
+            // The party page stays inside the body and lists keep a usable height.
+            let p = party_layout(&l);
+            let body = Rect::new(
+                l.body[0] as i32,
+                l.body[1] as i32,
+                l.body[2] as i32,
+                l.body[3] as i32,
+            );
+            let list = Rect::new(
+                p.list[0] as i32,
+                p.list[1] as i32,
+                p.list[2] as i32,
+                p.list[3] as i32,
+            );
+            assert!(list.h >= 24 && list.w > 0);
+            assert!(body.contains((list.x, list.y)));
+            for rect in [p.field, p.primary, p.secondary, p.tertiary] {
+                let r = Rect::new(
+                    rect[0] as i32,
+                    rect[1] as i32,
+                    rect[2] as i32,
+                    rect[3] as i32,
+                );
+                assert!(body.contains((r.x, r.y)));
+                assert!(r.x + r.w <= body.x + body.w + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn the_task_rows_follow_the_detail_scroll() {
+        let client = synced_client();
+        let detail = {
+            let mut client = client;
+            client.apply(UiIntent::SelectQuest(qid("a")));
+            client.detail().expect("detail")
+        };
+        let panel = Rect::new(600, 40, 240, 60);
+        let top = task_rows(&detail, panel, 0);
+        let scrolled = task_rows(&detail, panel, 30);
+        let first = top.rows.first().expect("a task row").1;
+        let later = scrolled.rows.first().expect("a task row").1;
+        assert_eq!(later[1], first[1] - 30.0);
+        // Off-viewport rows stop being visible rather than drawing over the panel edge.
+        let far = task_rows(&detail, panel, 10_000);
+        assert!(
+            far.rows
+                .iter()
+                .all(|(_, rect)| !far.visible(*rect) || rect[1] >= far.content[1])
+        );
+    }
+
+    #[test]
+    fn the_party_snapshot_drives_the_view_and_the_invites() {
+        let mut client = synced_client();
+        client.set_viewer(PlayerId::new("bob").expect("player"));
+        client.receive(ServerQuestPacket::PartyState {
+            party: Some(party_info()),
+            invites: Vec::new(),
+        });
+        let view = client.party_view.as_ref().expect("party view");
+        assert_eq!(view.members.len(), 2);
+        assert!(!view.is_leader);
+        assert!(view.members.iter().any(|member| member.leader));
+        assert!(view.members.iter().all(|member| !member.can_kick));
+
+        // Being invited while in no party still reaches the screen.
+        let mut invitee = synced_client();
+        invitee.set_viewer(PlayerId::new("eve").expect("player"));
+        invitee.receive(ServerQuestPacket::PartyState {
+            party: None,
+            invites: vec![PartyInviteInfo {
+                party: PartyId::new(7).expect("party"),
+                name: Some("The Guild".to_owned()),
+                leader: PlayerId::new("ana").expect("player"),
+            }],
+        });
+        assert!(invitee.party_view.is_none());
+        assert_eq!(invitee.party_invites.len(), 1);
+        assert_eq!(
+            selected_invite_party(&mut state_with(invitee)),
+            Some(7),
+            "the first invitation is selected by default"
+        );
+    }
+
+    #[test]
+    fn every_party_button_asks_the_core_for_its_action() {
+        let mut client = synced_client();
+        client.set_viewer(PlayerId::new("ana").expect("player"));
+        client.receive(ServerQuestPacket::PartyState {
+            party: Some(party_info()),
+            invites: Vec::new(),
+        });
+        let actions = [
+            PartyAction::Invite {
+                player: PlayerId::new("bob").expect("player"),
+            },
+            PartyAction::Join { party: 7 },
+            PartyAction::Accept,
+            PartyAction::Decline { party: 7 },
+            PartyAction::Leave,
+            PartyAction::Kick {
+                player: PlayerId::new("bob").expect("player"),
+            },
+        ];
+        for action in actions {
+            let effects = client.apply(UiIntent::PartyAction(action.clone()));
+            assert_eq!(effects, vec![UiEffect::Party(action)]);
+        }
+        assert_eq!(
+            packet_for(UiEffect::Party(PartyAction::Leave)),
+            Some(ClientQuestPacket::Party(PartyAction::Leave))
+        );
+    }
+
+    #[test]
+    fn a_shared_party_view_marks_the_leader_and_the_invites() {
+        let info = PartyInfo {
+            id: PartyId::new(9).expect("party"),
+            name: None,
+            leader: PlayerId::new("ana").expect("player"),
+            policy: RewardPolicy::SharedOnce,
+            members: vec![member("ana", true)],
+            invites: vec![PlayerId::new("bob").expect("player")],
+            completed: Vec::new(),
+        };
+        let view = PartyView::build(
+            &info,
+            &PlayerId::new("ana").expect("player"),
+            &BTreeSet::new(),
+        );
+        assert!(view.is_leader);
+        assert!(view.members[0].leader);
+        assert_eq!(view.invites.len(), 1);
     }
 }
