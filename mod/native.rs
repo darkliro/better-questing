@@ -28,15 +28,15 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use mod_api::{
     AttachmentCodec, AttachmentDescriptor, AttachmentError, AttachmentKey, ClientHost,
-    ClientLevelLoadEvent, ClientTickPostEvent, Command, CommandArgumentValue, CommandInvocation,
-    Compound, Flow, HandlerThread, Holder, Hooks, HostSide, IPayloadContext, IPayloadHandler,
-    Identifier, InteractionResult, ItemCraftedEvent, ItemPickedUpPostEvent, ItemStack,
-    KeyRegistration, LivingDeathEvent, PackType, PayloadBytes, PayloadDeclaration, PayloadDelivery,
-    PayloadDirection, PayloadHandleError, PayloadId, PayloadProtocol, PickupXpEvent,
-    PlayerAdvancementDoneEvent, PlayerChangedDimensionEvent, PlayerDestroyedBlockEvent,
-    PlayerInventoryChangedEvent, PlayerLoggedInEvent, PlayerRef, RegisterCommandsEvent,
-    RightClickItemEvent, ScreenInitPostEvent, ScreenRenderBackgroundEvent, ScreenRenderPostEvent,
-    ServerHost, ServerTickEvent, Tag, Text,
+    ClientLevelLoadEvent, ClientTickPostEvent, CodecContext, Command, CommandArgumentValue,
+    CommandInvocation, Compound, Flow, HandlerThread, Holder, Hooks, HostSide, IPayloadContext,
+    IPayloadHandler, Identifier, InteractionResult, ItemCraftedEvent, ItemPickedUpPostEvent,
+    ItemStack, KeyRegistration, LivingDeathEvent, PackType, PayloadBytes, PayloadDeclaration,
+    PayloadDelivery, PayloadDirection, PayloadHandleError, PayloadId, PayloadProtocol,
+    PickupXpEvent, PlayerAdvancementDoneEvent, PlayerChangedDimensionEvent,
+    PlayerDestroyedBlockEvent, PlayerInventoryChangedEvent, PlayerLoggedInEvent, PlayerRef,
+    RegisterCommandsEvent, RightClickItemEvent, ScreenInitPostEvent, ScreenRenderBackgroundEvent,
+    ScreenRenderPostEvent, ServerHost, ServerTickEvent, Tag, Text,
 };
 
 use crate::commands::{self, AdminCommand, Command as CoreCommand, UserCommand};
@@ -400,16 +400,19 @@ fn seen_meetings() -> &'static Mutex<BTreeSet<MeetingKey>> {
 }
 
 /// Encode the versioned core state into one NBT string.
-fn encode_progress(progress: &Progress) -> Result<Compound, AttachmentError> {
+fn encode_progress(
+    progress: &Progress,
+    _: &CodecContext,
+) -> Result<Option<Compound>, AttachmentError> {
     let bytes = storage::encode(BOOK_ID, progress).map_err(|_| AttachmentError::Encode)?;
     let text = String::from_utf8(bytes).map_err(|_| AttachmentError::Encode)?;
     let mut compound = Compound::new();
     compound.insert("state".into(), Tag::String(text.as_str().into()));
-    Ok(compound)
+    Ok(Some(compound))
 }
 
 /// Decode the versioned core state, tolerating edits to the book.
-fn decode_progress(compound: &Compound) -> Result<Progress, AttachmentError> {
+fn decode_progress(compound: &Compound, _: &CodecContext) -> Result<Progress, AttachmentError> {
     let Some(Tag::String(text)) = compound.get(&"state".into()) else {
         return Err(AttachmentError::Decode);
     };
