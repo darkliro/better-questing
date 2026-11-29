@@ -110,6 +110,11 @@ relative path under the same world folder, not under the server's working direct
 the new position is validated, written atomically to the same `DefaultQuests.json` and pushed
 to every client. `/bq_admin edit off` (or a bare `/bq_admin edit` to toggle) ends it.
 
+The detail pane fits at every window size: below 240 px of body width it takes the whole body
+and shows a `← Back` button. Consuming tasks show `[hand in]` and are settled by clicking the
+row (or `/bq_user submit <quest> <task>`). The `★` in the detail header pins a quest, and the
+matching `★` in the sidebar jumps back to the first pinned quest.
+
 `/bq_admin` requires an operator. `import_gtnh` refuses absolute paths, `..`,
 empty segments and Windows separators, backs up the previous book, writes the
 new one and reloads it immediately.
@@ -178,7 +183,7 @@ so edits in `core/` and `mod/` always reach the next package.
 
 ```sh
 export RUSTUP_TOOLCHAIN=1.99.1
-export CARGO_TARGET_DIR=/srv/build/sunrise-target
+export CARGO_TARGET_DIR="$PWD/target"   # any writable directory; /tmp works too
 export RUSTC_WRAPPER=sccache
 export CARGO_INCREMENTAL=0
 flock -x /tmp/sunrise_build.lock cargo fmt --all --check

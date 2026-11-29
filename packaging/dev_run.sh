@@ -9,7 +9,8 @@
 #   SUNRISE_SDK_BASE    an already built developer SDK base folder; derived from the checkout
 #                       when omitted
 #   SUNRISE_SDK_TRUSTED_KEY  the matching developer key; read from the base folder when omitted
-#   CARGO_TARGET_DIR    where cargo and cargo-sunrise-mod build (default: /srv/build/sunrise-target)
+#   CARGO_TARGET_DIR    where cargo and cargo-sunrise-mod build (default: <repo>/target,
+#                       or the system temp dir when the checkout is read-only)
 #
 # Any extra arguments are forwarded to the game, after `--`.
 set -euo pipefail
@@ -20,7 +21,11 @@ if [[ ! -d "$CHECKOUT" ]]; then
     CHECKOUT="$HOME/sunrise-test"
 fi
 RESOURCES="${SUNRISE_RESOURCES:?set SUNRISE_RESOURCES to the prepared sunrise-client resources}"
-TARGET="${CARGO_TARGET_DIR:-/srv/build/sunrise-target}"
+TARGET="${CARGO_TARGET_DIR:-$ROOT/target}"
+if ! mkdir -p "$TARGET" 2>/dev/null || [[ ! -w "$TARGET" ]]; then
+    TARGET="${TMPDIR:-/tmp}/better-questing-target"
+    mkdir -p "$TARGET"
+fi
 TOOLCHAIN="${RUSTUP_TOOLCHAIN:-1.99.1}"
 COMMIT="$(sed -n 's/^sunrise = "\([0-9a-f]\{40\}\)"/\1/p' "$ROOT/mod/sunrise-mod.toml")"
 if [[ -z "$COMMIT" ]]; then

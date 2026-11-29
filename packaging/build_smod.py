@@ -34,6 +34,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -237,10 +238,37 @@ def pack(staging: Path, files: list[Path]) -> Path:
     return archive
 
 
+def default_target(root: Path) -> Path:
+    """A writable Cargo target, never a fixed system path.
+
+    `CARGO_TARGET_DIR` wins. Otherwise the checkout's own `target/` is used when it can be
+    written; a read-only checkout falls back to the platform temporary directory, so a
+    clone under `/srv` or a package install still runs without elevated permissions.
+    """
+    explicit = os.environ.get("CARGO_TARGET_DIR")
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+    candidate = root / "target"
+    try:
+        candidate.mkdir(parents=True, exist_ok=True)
+        probe = candidate / ".write-probe"
+        probe.write_text("", encoding="utf-8")
+        probe.unlink()
+        return candidate.resolve()
+    except OSError:
+        return Path(tempfile.gettempdir()) / "better-questing-target"
+
+
 def build(staging: Path) -> Path | None:
+    environment = os.environ.copy()
     if shutil.which("cargo-sunrise-mod") is None:
-        fail("cargo-sunrise-mod is not on PATH")
-    subprocess.run(["cargo", "sunrise-mod", "build"], cwd=staging, check=True)
+        # A source checkout without the tool installed: build the one from this repository
+        # instead of demanding a system-installed binary.
+        tool = build_debug_tool(Path.cwd(), reuse=True)
+        environment["PATH"] = f"{tool.parent}{os.pathsep}{environment.get('PATH', '')}"
+    subprocess.run(
+        ["cargo", "sunrise-mod", "build"], cwd=staging, check=True, env=environment
+    )
     return built_package(staging)
 
 
@@ -260,9 +288,15 @@ def git_head(checkout: Path) -> str:
         fail(f"cannot read the commit of {checkout}: {error}")
 
 
-def build_debug_tool(checkout: Path) -> Path:
-    """Build `cargo-sunrise-mod` in debug mode, the only build that trusts a developer key."""
-    target = Path(os.environ.get("CARGO_TARGET_DIR", checkout / "target")).resolve()
+def build_debug_tool(checkout: Path, reuse: bool = False) -> Path:
+    """Build `cargo-sunrise-mod` in debug mode, the only build that trusts a developer key.
+
+    `build()` may reuse an installed tool; a developer SDK must not, because a release
+    build refuses the unsigned SDK no matter what `SUNRISE_SDK_TRUSTED_KEY` says.
+    """
+    if reuse and (existing := shutil.which("cargo-sunrise-mod")):
+        return Path(existing)
+    target = default_target(checkout)
     tool = target / "debug" / "cargo-sunrise-mod"
     # Always ask Cargo: a tool built from another commit must be rebuilt, and an up-to-date
     # one costs a no-op. Only a debug build trusts `SUNRISE_SDK_TRUSTED_KEY`.
@@ -328,10 +362,7 @@ def build_from_checkout(staging: Path, checkout: Path, commit: str) -> Path:
     environment["SUNRISE_SDK_BASE"] = str(base)
     environment["SUNRISE_SDK_TRUSTED_KEY"] = key
     environment["PATH"] = f"{tool.parent}{os.pathsep}{environment.get('PATH', '')}"
-    environment.setdefault(
-        "CARGO_TARGET_DIR",
-        str(Path(os.environ.get("CARGO_TARGET_DIR", checkout / "target")).resolve()),
-    )
+    environment.setdefault("CARGO_TARGET_DIR", str(default_target(checkout)))
     subprocess.run(["cargo", "sunrise-mod", "build"], cwd=staging, check=True, env=environment)
     return built_package(staging)
 

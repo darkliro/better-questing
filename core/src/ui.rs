@@ -193,6 +193,28 @@ pub fn visual_state(progress: &Progress, quest: &Quest) -> QuestVisualState {
     }
 }
 
+/// Remove Minecraft `§` formatting codes from `text`.
+///
+/// Book text imported from GTNH often carries legacy colour codes. The screen paints plain
+/// text, so the codes are dropped at projection time instead of showing as stray glyphs. A
+/// trailing `§` is dropped too.
+pub fn strip_formatting(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut skip = false;
+    for character in text.chars() {
+        if skip {
+            skip = false;
+            continue;
+        }
+        if character == '§' {
+            skip = true;
+            continue;
+        }
+        output.push(character);
+    }
+    output
+}
+
 /// One chapter row in the book view.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,7 +256,7 @@ impl QuestBookView {
         for chapter in book.display_order() {
             let mut row = ChapterListView {
                 id: chapter.id.clone(),
-                title: chapter.title.clone(),
+                title: strip_formatting(&chapter.title),
                 icon: chapter.icon.clone(),
                 order: chapter.order,
                 done: 0,
@@ -395,7 +417,7 @@ impl ChapterCanvasView {
             };
             nodes.push(CanvasNodeView {
                 id: quest.id.clone(),
-                title: quest.title.clone(),
+                title: strip_formatting(&quest.title),
                 icon: quest.icon.clone(),
                 rect,
                 status: visual_state(progress, quest),
@@ -439,7 +461,7 @@ impl ChapterCanvasView {
         }
         Self {
             chapter: chapter.id.clone(),
-            title: chapter.title.clone(),
+            title: strip_formatting(&chapter.title),
             bounds: bounds.unwrap_or_else(|| Rect::new(0, 0, 1, 1)),
             nodes,
             edges,
@@ -528,6 +550,8 @@ pub struct QuestDetailView {
     pub can_go_back: bool,
     /// Whether there is a later quest in the navigation history.
     pub can_go_forward: bool,
+    /// Whether the player pinned this quest.
+    pub pinned: bool,
     /// The choice option selected locally.
     pub selected_choice: Option<usize>,
 }
@@ -556,7 +580,7 @@ impl QuestDetailView {
                 TaskDetailView {
                     index: index as u32,
                     kind: task.kind().to_owned(),
-                    label: task_label(task),
+                    label: strip_formatting(&task_label(task)),
                     current,
                     required,
                     percent: task_state.map_or(0, |state| task_percent(task, state, position)),
@@ -581,7 +605,7 @@ impl QuestDetailView {
             .iter()
             .map(|reward| RewardDetailView {
                 kind: reward.kind().to_owned(),
-                label: reward_label(reward),
+                label: strip_formatting(&reward_label(reward)),
                 claimed,
                 needs_choice: matches!(reward, Reward::Choice { .. }),
                 options: match reward {
@@ -598,8 +622,8 @@ impl QuestDetailView {
         let can_submit = tasks.iter().any(|task| task.can_submit);
         Some(Self {
             quest: quest.id.clone(),
-            title: quest.title.clone(),
-            description: quest.description.clone(),
+            title: strip_formatting(&quest.title),
+            description: strip_formatting(&quest.description),
             prerequisites: quest.requires.clone(),
             status,
             visual: visual_state(progress, quest),
@@ -612,6 +636,7 @@ impl QuestDetailView {
             can_submit,
             can_go_back: false,
             can_go_forward: false,
+            pinned: false,
             selected_choice,
         })
     }
@@ -653,6 +678,11 @@ pub enum DetailAction {
     Back,
     /// Navigate to the next quest in history.
     Forward,
+    /// Pin or unpin the open quest.
+    TogglePin {
+        /// The quest.
+        quest: QuestId,
+    },
     /// Pick a choice-reward option.
     Choice {
         /// The quest.
@@ -732,6 +762,8 @@ pub struct DetailLayout {
     pub back: Rect,
     /// The history forward button, in the header.
     pub forward: Rect,
+    /// The pin toggle, in the header.
+    pub pin: Rect,
     /// The visible content band, under the header.
     pub content: Rect,
     /// The scrolled rows.
@@ -761,10 +793,11 @@ pub fn detail_layout(detail: &QuestDetailView, panel: Rect, scroll: i32) -> Deta
     let close = Rect::new(panel.x + panel.w - 26, panel.y + 4, 18, 18);
     let forward = Rect::new(close.x - 20, panel.y + 4, 18, 18);
     let back = Rect::new(forward.x - 20, panel.y + 4, 18, 18);
+    let pin = Rect::new(back.x - 20, panel.y + 4, 18, 18);
     let header = Rect::new(
         panel.x + DETAIL_PAD,
         panel.y + 4,
-        (back.x - panel.x - DETAIL_PAD - 4).max(1),
+        (pin.x - panel.x - DETAIL_PAD - 4).max(1),
         14,
     );
     let content_top = panel.y + DETAIL_HEADER;
@@ -902,6 +935,12 @@ pub fn detail_layout(detail: &QuestDetailView, panel: Rect, scroll: i32) -> Deta
             action: DetailAction::Forward,
         });
     }
+    hits.push(DetailHit {
+        rect: pin,
+        action: DetailAction::TogglePin {
+            quest: detail.quest.clone(),
+        },
+    });
     for row in &mut rows {
         row.rect.y -= scroll;
         let visible = row
@@ -958,6 +997,7 @@ pub fn detail_layout(detail: &QuestDetailView, panel: Rect, scroll: i32) -> Deta
         close,
         back,
         forward,
+        pin,
         content: Rect::new(panel.x, content_top, panel.w, viewport_h),
         rows,
         hits,
@@ -1466,6 +1506,13 @@ pub enum UiIntent {
     HistoryBack,
     /// Navigate to the next quest in history.
     HistoryForward,
+    /// Pin or unpin a quest.
+    TogglePin {
+        /// The quest.
+        quest: QuestId,
+    },
+    /// Jump to the first pinned quest, if any.
+    JumpToPin,
     /// Ask the server to scan the inventory.
     RequestDetect {
         /// The quest, or every visible quest.
@@ -1563,6 +1610,8 @@ pub struct UiState {
     pub history_at: usize,
     /// Set when a cross-chapter jump already centred a node, so the screen skips auto-fit.
     pub pending_focus: bool,
+    /// Quests the player pinned from the detail pane.
+    pub pinned: BTreeSet<QuestId>,
 }
 
 impl UiState {
@@ -1579,6 +1628,7 @@ impl UiState {
             history: Vec::new(),
             history_at: 0,
             pending_focus: false,
+            pinned: BTreeSet::new(),
         }
     }
 
@@ -1612,6 +1662,7 @@ impl UiState {
         // History is screen state, not book data, so it is stamped on after projection.
         detail.can_go_back = self.history_at > 0;
         detail.can_go_forward = self.history_at + 1 < self.history.len();
+        detail.pinned = self.pinned.contains(id);
         Some(detail)
     }
 
@@ -1721,6 +1772,16 @@ impl UiState {
                     if let Some(id) = self.history.get(self.history_at).cloned() {
                         effects.extend(self.go_to(&id, book, progress, engine, false));
                     }
+                }
+            }
+            UiIntent::TogglePin { quest } => {
+                if book.quest(&quest).is_some() && !self.pinned.remove(&quest) {
+                    self.pinned.insert(quest);
+                }
+            }
+            UiIntent::JumpToPin => {
+                if let Some(quest) = self.pinned.iter().next().cloned() {
+                    effects.extend(self.go_to(&quest, book, progress, engine, true));
                 }
             }
             UiIntent::ClearSelection => {
@@ -2340,5 +2401,48 @@ mod tests {
         assert_eq!(state.selected, Some(qid("a")));
         state.apply(UiIntent::HistoryForward, &book, &progress, &engine);
         assert_eq!(state.selected, Some(qid("b")));
+    }
+
+    #[test]
+    fn legacy_formatting_codes_are_stripped_from_projected_text() {
+        assert_eq!(strip_formatting("§aGreen§r plain"), "Green plain");
+        assert_eq!(strip_formatting("§"), "");
+        assert_eq!(strip_formatting("no codes"), "no codes");
+        let id = qid("a");
+        let quest = Quest::new(id.clone(), "§6Golden")
+            .with_description("§7A grey line")
+            .task(Task::Checkbox { label: "x".into() });
+        let book = Arc::new(
+            QuestBook::new([
+                Chapter::new(crate::id::ChapterId::new("one").unwrap(), "One").quest(quest),
+            ])
+            .unwrap(),
+        );
+        let mut progress = Progress::new();
+        progress.ensure(&book);
+        let detail = QuestDetailView::build(&book, &progress, &id, None, None).unwrap();
+        assert_eq!(detail.title, "Golden");
+        assert_eq!(detail.description, "A grey line");
+    }
+
+    #[test]
+    fn the_pin_toggle_is_a_header_hit_even_when_history_is_empty() {
+        let (book, _engine) = book();
+        let mut progress = Progress::new();
+        progress.ensure(&book);
+        let mut detail = QuestDetailView::build(&book, &progress, &qid("a"), None, None).unwrap();
+        assert!(!detail.pinned);
+        detail.pinned = true;
+        let layout = detail_layout(&detail, Rect::new(0, 0, 320, 400), 0);
+        assert!(
+            layout
+                .hits
+                .iter()
+                .any(|hit| matches!(hit.action, DetailAction::TogglePin { .. }))
+        );
+        assert_eq!(
+            detail_action_at(&layout, layout.pin.center()),
+            Some(DetailAction::TogglePin { quest: qid("a") })
+        );
     }
 }

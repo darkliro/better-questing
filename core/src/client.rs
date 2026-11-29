@@ -130,6 +130,21 @@ impl ClientQuestState {
                 book,
                 progress,
             } => {
+                // Identical snapshots are common (a party sync or a periodic save often
+                // carries the same state). Installing them would bump `revision` and force
+                // the screen to re-create every widget, which steals focus from a text field.
+                let unchanged = self.synced()
+                    && self.snapshot.as_ref() == Some(&snapshot)
+                    && self.statuses == statuses
+                    && match (book.as_ref(), self.book.as_deref()) {
+                        (Some(incoming), Some(current)) => incoming == current,
+                        (None, _) => false,
+                        (Some(_), None) => false,
+                    };
+                if unchanged {
+                    self.error = None;
+                    return Vec::new();
+                }
                 self.snapshot = Some(snapshot);
                 self.statuses = statuses;
                 if let (Some(book), Some(mut progress)) = (book, progress) {
@@ -170,6 +185,7 @@ impl ClientQuestState {
                 status,
                 tasks: _,
             } => {
+                let changed = self.statuses.get(&quest) != Some(&status);
                 self.statuses.insert(quest.clone(), status);
                 if let Some(progress) = self.progress.as_mut()
                     && let Some(entry) = progress.get_mut(&quest)
@@ -179,20 +195,31 @@ impl ClientQuestState {
                 // The delta proves the server accepted the last action, so a transient
                 // refusal from it is no longer the current state.
                 self.error = None;
-                self.refresh_ui();
-                self.revision = self.revision.wrapping_add(1);
+                if changed {
+                    self.refresh_ui();
+                    self.revision = self.revision.wrapping_add(1);
+                }
             }
             ServerQuestPacket::ClaimResult { message, .. } => {
+                let changed = self.last_claim.as_deref() != Some(message.as_str());
                 self.last_claim = Some(message);
-                self.revision = self.revision.wrapping_add(1);
+                if changed {
+                    self.revision = self.revision.wrapping_add(1);
+                }
             }
             ServerQuestPacket::PartyState { party, invites } => {
+                if self.party == party && self.party_invites == invites {
+                    return Vec::new();
+                }
                 self.party = party;
                 self.party_invites = invites;
                 self.rebuild_party_view();
                 self.revision = self.revision.wrapping_add(1);
             }
             ServerQuestPacket::EditMode { enabled } => {
+                if self.edit_mode == enabled {
+                    return Vec::new();
+                }
                 self.edit_mode = enabled;
                 self.revision = self.revision.wrapping_add(1);
             }
@@ -791,5 +818,61 @@ mod tests {
         client.receive(ServerQuestPacket::EditMode { enabled: true });
         assert!(client.edit_mode);
         assert!(client.revision >= 2);
+    }
+
+    #[test]
+    fn identical_snapshots_and_party_states_do_not_bump_the_revision() {
+        let book = cross_chapter_book();
+        let mut progress = Progress::new();
+        progress.ensure(&book);
+        let mut client = ClientQuestState::new(Rect::new(0, 0, 640, 480));
+        client.receive(snapshot_packet(&book, &progress));
+        let revision = client.revision;
+
+        // A periodic server save resends the same projection: the screen must not remount,
+        // or a focused EditBox loses its cursor.
+        client.receive(snapshot_packet(&book, &progress));
+        assert_eq!(client.revision, revision);
+
+        let party = crate::party::PartyInfo {
+            id: crate::party::PartyId::new(7).expect("party id"),
+            name: Some("Steel".to_owned()),
+            leader: PlayerId::new("alice").unwrap(),
+            policy: crate::party::RewardPolicy::PerPlayer,
+            members: Vec::new(),
+            invites: Vec::new(),
+            completed: Vec::new(),
+        };
+        let packet = ServerQuestPacket::PartyState {
+            party: Some(party.clone()),
+            invites: Vec::new(),
+        };
+        client.receive(packet.clone());
+        assert!(client.revision > revision);
+        let after_party = client.revision;
+        client.receive(packet);
+        assert_eq!(client.revision, after_party);
+    }
+
+    #[test]
+    fn pinning_is_client_side_and_jumps_to_the_pinned_quest() {
+        let book = cross_chapter_book();
+        let mut progress = Progress::new();
+        progress.ensure(&book);
+        let mut client = ClientQuestState::new(Rect::new(0, 0, 640, 480));
+        client.receive(snapshot_packet(&book, &progress));
+        client.apply(UiIntent::SelectQuest(QuestId::new("a1").unwrap()));
+        client.apply(UiIntent::TogglePin {
+            quest: QuestId::new("a1").unwrap(),
+        });
+        assert!(client.detail().unwrap().pinned);
+        client.apply(UiIntent::SelectChapter(ChapterId::new("b").unwrap()));
+        client.apply(UiIntent::JumpToPin);
+        assert_eq!(client.ui.selected, Some(QuestId::new("a1").unwrap()));
+        assert_eq!(client.active_chapter_index(), Some(0));
+        client.apply(UiIntent::TogglePin {
+            quest: QuestId::new("a1").unwrap(),
+        });
+        assert!(client.ui.pinned.is_empty());
     }
 }

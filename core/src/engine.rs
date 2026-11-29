@@ -1827,6 +1827,19 @@ mod tests {
             "give alice diamond; say alice done 1steel"
         );
         assert_eq!(substitute_command("say UNKNOWN", &variables), "say UNKNOWN");
+        // GTNH command rewards spell the same idea as bare VAR_NAME / VAR_UUID tokens.
+        let legacy = BTreeMap::from([
+            ("VAR_NAME".to_owned(), "alice".to_owned()),
+            ("VAR_UUID".to_owned(), "0000-1111".to_owned()),
+        ]);
+        assert_eq!(
+            substitute_command("say VAR_NAME done VAR_UUID", &legacy),
+            "say alice done 0000-1111"
+        );
+        assert_eq!(
+            substitute_command("say {VAR_NAME} {VAR_UUID}", &legacy),
+            "say alice 0000-1111"
+        );
     }
 
     #[test]

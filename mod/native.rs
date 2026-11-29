@@ -858,6 +858,7 @@ impl Hooks for BetterQuesting {
             let Some(mut progress) = load_progress(host, player) else {
                 continue;
             };
+            let before = progress.clone();
             let now = now_seconds(host, player);
             // A party member may have completed a quest since the last tick: apply it before
             // evaluating, so online members unlock dependents in real time instead of at login.
@@ -883,7 +884,11 @@ impl Hooks for BetterQuesting {
             };
             let completed = engine.evaluate_at(&mut progress, position.as_ref(), now);
             let claimed = auto_claim(host, player, &mut progress, &engine, &completed, now);
-            save_progress(host, player, progress);
+            // A periodic evaluation usually changes nothing. Saving only a real mutation
+            // keeps `revision` (and therefore the screen's widgets and focus) stable.
+            if progress != before {
+                save_progress(host, player, progress);
+            }
             if !completed.is_empty() {
                 notify_completed(host, player, &engine, &completed);
             }
@@ -2436,9 +2441,14 @@ impl ClaimHost for InventoryClaim<'_> {
     fn command_variables(&self) -> BTreeMap<String, String> {
         let mut variables = BTreeMap::new();
         if let Some(name) = self.player.entity().name(self.host) {
+            // `{PLAYER}` / `PLAYER` are this mod's names; `VAR_NAME` / `VAR_UUID` are the
+            // placeholders GTNH command rewards ship with.
+            variables.insert("VAR_NAME".to_owned(), name.clone());
             variables.insert("PLAYER".to_owned(), name);
         }
-        variables.insert("PLAYER_UUID".to_owned(), self.player.uuid().to_string());
+        let uuid = self.player.uuid().to_string();
+        variables.insert("VAR_UUID".to_owned(), uuid.clone());
+        variables.insert("PLAYER_UUID".to_owned(), uuid);
         variables
     }
 }

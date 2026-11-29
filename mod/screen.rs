@@ -31,7 +31,7 @@ use crate::party::PartyInviteInfo;
 use crate::ui::{
     CanvasViewport, DEFAULT_VIEW, DetailAction, DetailLayout, DetailRowKind, DragGesture,
     DragOutcome, EdgeState, PartyView, QuestDetailView, QuestVisualState, Rect, UiEffect, UiIntent,
-    detail_action_at, detail_layout,
+    detail_action_at, detail_layout, DETAIL_PAD,
 };
 
 use crate::native::{MOD_ID, send_client_packet};
@@ -53,6 +53,7 @@ struct Layout {
     search: [f32; 4],
     filter: [f32; 4],
     fit: [f32; 4],
+    pin: [f32; 4],
     party: [f32; 4],
     close: [f32; 4],
     detect: [f32; 4],
@@ -80,18 +81,36 @@ struct PartyLayout {
 /// The graph and detail rectangles inside the central body.
 fn panes(layout: &Layout, show_detail: bool) -> ([f32; 4], [f32; 4]) {
     let body = layout.body;
-    if !show_detail || body[2] < 360.0 {
+    if !show_detail {
         return (body, [body[0] + body[2], body[1], 0.0, body[3]]);
     }
-    let graph_width = (body[2] * 0.56).max(180.0);
-    let graph = [body[0], body[1], graph_width, body[3]];
-    let detail = [
-        body[0] + graph_width + 8.0,
-        body[1],
-        (body[2] - graph_width - 8.0).max(0.0),
-        body[3],
-    ];
-    (graph, detail)
+    // A detail pane is useful at every window size. Above 240 px the body splits into a
+    // graph plus a compact detail column; below it the detail takes the whole body and the
+    // pane shows a Back button (the graph is one click away, not unreachable).
+    if body[2] >= 240.0 {
+        let detail_width = (body[2] * 0.45)
+            .clamp(150.0, 240.0)
+            .min((body[2] - 80.0).max(0.0));
+        let graph_width = (body[2] - detail_width - 8.0).max(0.0);
+        let graph = [body[0], body[1], graph_width, body[3]];
+        let detail = [
+            body[0] + graph_width + 8.0,
+            body[1],
+            (body[2] - graph_width - 8.0).max(0.0),
+            body[3],
+        ];
+        (graph, detail)
+    } else {
+        (
+            [body[0] + body[2], body[1], 0.0, body[3]],
+            body,
+        )
+    }
+}
+
+/// The "← Back" target painted when the detail pane covers the graph.
+fn compact_back(layout: &DetailLayout) -> Rect {
+    Rect::new(layout.panel.x + DETAIL_PAD, layout.panel.y + 4, 62, 15)
 }
 
 /// The gap between two toolbar controls, in GUI pixels.
@@ -151,11 +170,15 @@ fn layout(width: f32, height: f32) -> Layout {
     let fit = [filter[0] + filter_width + BAR_GAP, top, fit_width, row];
 
     let list_width = (panel[2] * 0.32).clamp(150.0, 280.0);
+    // The pin quick-jump lives in the sidebar's title row, where it never competes with the
+    // toolbar budget, and is reachable at every supported width.
+    let pin = [panel[0] + 16.0 + list_width - 22.0, top + 28.0, 20.0, 14.0];
     Layout {
         panel,
         search,
         filter,
         fit,
+        pin,
         party,
         close,
         detect,
@@ -262,8 +285,6 @@ struct ScreenState {
     drag_node: Option<DragNode>,
     /// The live position of the node being dragged in edit mode.
     edit_preview: Option<(QuestId, (i32, i32))>,
-    /// The search text the mounted sidebar labels were built from.
-    shown_search: String,
     party_name: String,
     party_player: String,
     member_sel: Option<usize>,
@@ -294,7 +315,6 @@ impl ScreenState {
             gesture: DragGesture::default(),
             drag_node: None,
             edit_preview: None,
-            shown_search: String::new(),
             party_name: String::new(),
             party_player: String::new(),
             member_sel: None,
@@ -537,6 +557,8 @@ struct NodeDraw {
 struct EdgeDraw {
     segments: Vec<[f32; 4]>,
     color: u32,
+    /// Arrow tip at the dependent node and the direction the edge arrives from.
+    tip: (f32, f32, i32, i32),
 }
 
 /// A horizontal 2-pixel segment between two x coordinates.
@@ -632,9 +654,21 @@ fn graph_frame() -> Option<GraphFrame> {
                 continue;
             };
             let segments = edge_segments(from, to);
+            let (fcx, fcy) = from.center();
+            let (tcx, tcy) = to.center();
+            let tip = if tcx > fcx {
+                (to.x as f32, tcy as f32, 1, 0)
+            } else if tcx < fcx {
+                ((to.x + to.w) as f32, tcy as f32, -1, 0)
+            } else if tcy > fcy {
+                (tcx as f32, to.y as f32, 0, 1)
+            } else {
+                (tcx as f32, (to.y + to.h) as f32, 0, -1)
+            };
             edges.push(EdgeDraw {
                 segments,
                 color: edge_color(edge.state, edge.style == crate::ui::EdgeStyle::Dashed),
+                tip,
             });
         }
         let hover = state
@@ -671,14 +705,45 @@ fn paint_graph(
     );
     let clip = [view.x as f32, view.y as f32, view.w as f32, view.h as f32];
     let _ = draw.with_scissor(clip, &mut |scoped| {
+        // A faint grid gives the camera a sense of motion without competing with the nodes.
+        let grid = 32.0;
+        let mut gx = view.x as f32;
+        while gx < view.x as f32 + view.w as f32 {
+            scoped.fill([gx, view.y as f32, 1.0, view.h as f32], 0x10FF_FFFF);
+            gx += grid;
+        }
+        let mut gy = view.y as f32;
+        while gy < view.y as f32 + view.h as f32 {
+            scoped.fill([view.x as f32, gy, view.w as f32, 1.0], 0x10FF_FFFF);
+            gy += grid;
+        }
         for edge in edges {
             for segment in &edge.segments {
                 scoped.fill(*segment, edge.color);
             }
+            // A small chevron marks the dependent end, so direction survives orthogonal routing.
+            let (tx, ty, dx, _dy) = edge.tip;
+            if dx != 0 {
+                scoped.fill([tx - 4.0, ty - 3.0, 2.0, 6.0], edge.color);
+                scoped.fill([tx - 6.0, ty - 1.0, 2.0, 2.0], edge.color);
+            } else {
+                scoped.fill([tx - 3.0, ty - 4.0, 6.0, 2.0], edge.color);
+                scoped.fill([tx - 1.0, ty - 6.0, 2.0, 2.0], edge.color);
+            }
         }
         for node in nodes {
             let [x, y, w, h] = node.rect;
+            // A one-pixel drop shadow lifts the node off the grid; the inner top line reads
+            // as a highlight, which keeps the six states distinct even at 24x24.
+            scoped.fill([x + 1.0, y + 2.0, w, h], 0x5000_0000);
+            if node.selected {
+                scoped.fill([x - 2.0, y - 2.0, w + 4.0, 2.0], 0x60FF_D24A);
+                scoped.fill([x - 2.0, y + h, w + 4.0, 2.0], 0x60FF_D24A);
+                scoped.fill([x - 2.0, y - 2.0, 2.0, h + 4.0], 0x60FF_D24A);
+                scoped.fill([x + w, y - 2.0, 2.0, h + 4.0], 0x60FF_D24A);
+            }
             scoped.fill(node.rect, node.fill);
+            scoped.fill([x + 1.0, y + 1.0, (w - 2.0).max(1.0), 1.0], 0x30FF_FFFF);
             let border = if node.selected {
                 0xFFFF_FFFF
             } else {
@@ -1002,6 +1067,7 @@ fn intent_for(action: DetailAction) -> UiIntent {
         DetailAction::SubmitTask { quest, task } => UiIntent::SubmitTask { quest, task },
         DetailAction::Back => UiIntent::HistoryBack,
         DetailAction::Forward => UiIntent::HistoryForward,
+        DetailAction::TogglePin { quest } => UiIntent::TogglePin { quest },
         DetailAction::Choice { quest, choice } => UiIntent::SelectChoice { quest, choice },
         DetailAction::OpenQuest { quest } => UiIntent::SelectQuest(quest),
     }
@@ -1048,20 +1114,31 @@ fn paint_detail(
     detail: &QuestDetailView,
     layout: &DetailLayout,
     scroll: i32,
+    back_to_graph: bool,
+    mouse: [f32; 2],
 ) {
     let panel = frect(&layout.panel);
     draw.draw_menu_background_with_piping(panel, false, true);
 
     let header = frect(&layout.header);
-    let title = short_title(&detail.title, header[2]);
-    let mut title_widget = StringWidget::new(header, Text::literal(title));
-    title_widget.render(host, draw, [0.0; 2], false, false, 0.0);
+    if back_to_graph {
+        // The pane covers the graph at very small sizes: an explicit way back beats
+        // expecting the player to discover that Escape clears the selection.
+        let back = frect(&compact_back(layout));
+        draw.fill(back, 0xFF3A4A6A);
+        draw.text("← Back", [back[0] + 5.0, back[1] + 4.0], 0xFFFF_FFFF, true);
+    } else {
+        let title = short_title(&detail.title, header[2]);
+        let mut title_widget = StringWidget::new(header, Text::literal(title));
+        title_widget.render(host, draw, [0.0; 2], false, false, 0.0);
 
-    let badge_text = detail.visual.label();
-    let badge_x = header[0] + draw.text_width(&short_title(&detail.title, header[2])) + 6.0;
-    let badge = [badge_x, header[1] + 2.0, (header[2] - 100.0).max(1.0), 9.0];
-    let mut badge_widget = StringWidget::new(badge, Text::literal(badge_text)).color(0xFFA0_C0E0);
-    badge_widget.render(host, draw, [0.0; 2], false, false, 0.0);
+        let badge_text = detail.visual.label();
+        let badge_x = header[0] + draw.text_width(&short_title(&detail.title, header[2])) + 6.0;
+        let badge = [badge_x, header[1] + 2.0, (header[2] - 100.0).max(1.0), 9.0];
+        let mut badge_widget =
+            StringWidget::new(badge, Text::literal(badge_text)).color(0xFFA0_C0E0);
+        badge_widget.render(host, draw, [0.0; 2], false, false, 0.0);
+    }
 
     let close = frect(&layout.close);
     draw.fill(close, 0xFF7A2E2E);
@@ -1072,9 +1149,10 @@ fn paint_detail(
         0xFFFF_FFFF,
         false,
     );
-    for (rect, glyph, enabled) in [
-        (layout.back, "<", detail.can_go_back),
-        (layout.forward, ">", detail.can_go_forward),
+    for (rect, glyph, enabled, mark_colour) in [
+        (layout.pin, "★", true, if detail.pinned { 0xFFFF_D24A } else { 0xFF8A8A96 }),
+        (layout.back, "<", detail.can_go_back, 0xFFFF_FFFF),
+        (layout.forward, ">", detail.can_go_forward, 0xFFFF_FFFF),
     ] {
         let [x, y, w, h] = frect(&rect);
         draw.fill(
@@ -1085,7 +1163,7 @@ fn paint_detail(
         draw.text(
             glyph,
             [x + (w - glyph_w) / 2.0, y + 5.0],
-            if enabled { 0xFFFF_FFFF } else { 0xFF6A6A70 },
+            if enabled { mark_colour } else { 0xFF6A6A70 },
             false,
         );
     }
@@ -1097,15 +1175,41 @@ fn paint_detail(
     let mut scroll_panel = ScrollPanel::new(content, content_height).content(
         move |scoped: &mut dyn DrawContext, _viewport: [f32; 4]| {
             let detail = &detail_text;
+            let pointer = (mouse[0] as i32, mouse[1] as i32);
             for row in &rows {
                 let x = row.rect.x as f32 + 4.0;
                 let y = row.rect.y as f32 + 3.0;
+                let interactive = match row.kind {
+                    DetailRowKind::Prerequisite(_) | DetailRowKind::Choice { .. } => true,
+                    DetailRowKind::Task(index) => detail
+                        .tasks
+                        .get(index)
+                        .is_some_and(|task| task.can_submit || task.can_check),
+                    DetailRowKind::Detect => detail.can_detect,
+                    DetailRowKind::Claim => detail.can_claim,
+                    _ => false,
+                };
+                if interactive && row.rect.contains(pointer) {
+                    scoped.fill(
+                        [
+                            row.rect.x as f32,
+                            row.rect.y as f32,
+                            row.rect.w as f32,
+                            row.rect.h as f32,
+                        ],
+                        0x20FF_FFFF,
+                    );
+                }
                 match row.kind {
                     DetailRowKind::Description => {
                         // Painted after the panel, where the borrowed host is in reach.
                     }
                     DetailRowKind::PrerequisitesHeader => {
                         scoped.text("Prerequisites", [x, y], 0xFFFF_D24A, true);
+                        scoped.fill(
+                            [x, y + 11.0, (row.rect.w as f32 - 8.0).max(1.0), 1.0],
+                            0x604A_4A52,
+                        );
                     }
                     DetailRowKind::Prerequisite(index) => {
                         let Some(quest) = detail.prerequisites.get(index) else {
@@ -1120,6 +1224,10 @@ fn paint_detail(
                     }
                     DetailRowKind::TasksHeader => {
                         scoped.text("Tasks", [x, y], 0xFFFF_D24A, true);
+                        scoped.fill(
+                            [x, y + 11.0, (row.rect.w as f32 - 8.0).max(1.0), 1.0],
+                            0x604A_4A52,
+                        );
                     }
                     DetailRowKind::Task(index) => {
                         let Some(task) = detail.tasks.get(index) else {
@@ -1129,16 +1237,46 @@ fn paint_detail(
                             // The mounted `Checkbox` paints the box and its label.
                             continue;
                         }
-                        let label = format!("{}  {}/{}", task.label, task.current, task.required);
+                        let mut label =
+                            format!("{}  {}/{}", task.label, task.current, task.required);
+                        if task.can_submit {
+                            label.push_str("  [hand in]");
+                        }
                         scoped.text(
                             &short_title(&label, row.rect.w as f32 - 8.0),
                             [x, y],
-                            if task.done { 0xFF8FD18F } else { 0xFFE0_E0E0 },
+                            if task.done {
+                                0xFF8FD18F
+                            } else if task.can_submit {
+                                0xFFFF_D24A
+                            } else {
+                                0xFFE0_E0E0
+                            },
                             false,
                         );
+                        if !task.done && task.required > 0 {
+                            scoped.fill(
+                                [x, y + 10.0, (row.rect.w as f32 - 10.0).max(1.0), 2.0],
+                                0xFF2A2A32,
+                            );
+                            scoped.fill(
+                                [
+                                    x,
+                                    y + 10.0,
+                                    ((row.rect.w as f32 - 10.0) * f32::from(task.percent) / 100.0)
+                                        .max(1.0),
+                                    2.0,
+                                ],
+                                0xFFD8A24A,
+                            );
+                        }
                     }
                     DetailRowKind::RewardsHeader => {
                         scoped.text("Rewards", [x, y], 0xFFFF_D24A, true);
+                        scoped.fill(
+                            [x, y + 11.0, (row.rect.w as f32 - 8.0).max(1.0), 1.0],
+                            0x604A_4A52,
+                        );
                     }
                     DetailRowKind::Reward(index) => {
                         let Some(reward) = detail.rewards.get(index) else {
@@ -1238,7 +1376,16 @@ impl ScreenWidget for DetailWidget {
             let panel = rect_of(state.detail_rect);
             let layout = detail_layout(&detail, panel, state.detail_scroll);
             state.detail_scroll = layout.scroll;
-            paint_detail(host, draw, &detail, &layout, state.detail_scroll);
+            let back_to_graph = state.graph_rect[2] <= 0.5;
+            paint_detail(
+                host,
+                draw,
+                &detail,
+                &layout,
+                state.detail_scroll,
+                back_to_graph,
+                [state.tooltip_at.0 as f32, state.tooltip_at.1 as f32],
+            );
         });
     }
 
@@ -1264,6 +1411,12 @@ impl ScreenWidget for DetailWidget {
             }
             let detail = state.client.detail()?;
             let layout = detail_layout(&detail, panel, state.detail_scroll);
+            if state.graph_rect[2] <= 0.5 && compact_back(&layout).contains(point) {
+                state.client.apply(UiIntent::ClearSelection);
+                state.relayout();
+                state.invalidate();
+                return Some(Vec::new());
+            }
             let action = detail_action_at(&layout, point)?;
             // A completed checkbox task is disabled; the click belongs to nothing.
             if let DetailAction::CheckTask { task, .. } = &action
@@ -1360,6 +1513,24 @@ fn mount(widgets: &mut dyn ScreenWidgets, data: &MountData) -> Mounted {
 
     let top = |widgets: &mut dyn ScreenWidgets, mounted: &mut Mounted| {
         if data.tab == Tab::Quests {
+            if visible(layout.pin) {
+                let pin = Button::new(layout.pin, Text::literal("★"), |_button, host| {
+                    let effects = with_state(|state| {
+                        match state.client.ui.selected.clone() {
+                            Some(quest) => state.client.apply(UiIntent::TogglePin { quest }),
+                            None => {
+                                let effects = state.client.apply(UiIntent::JumpToPin);
+                                state.relayout();
+                                state.invalidate();
+                                effects
+                            }
+                        }
+                    })
+                    .unwrap_or_default();
+                    send_effects(host, effects);
+                });
+                mounted.owned.push(widgets.add_button(pin));
+            }
             if visible(layout.search) {
                 let search = TextField::new(layout.search, 64)
                     .value(data.search.clone())
@@ -1381,6 +1552,9 @@ fn mount(widgets: &mut dyn ScreenWidgets, data: &MountData) -> Mounted {
                     CycleButton::new(layout.filter, values).on_change(|index, _host| {
                         with_state(|state| {
                             state.client.set_filter(index);
+                            // The sidebar shows per-chapter match counts; a preset click
+                            // may relabel rows, and clicking a button cannot lose focus.
+                            state.invalidate();
                         });
                     });
                 filter.set_index(data.filter.min(FILTER_LABELS.len() - 1));
@@ -1879,7 +2053,6 @@ pub fn on_screen_init(host: &dyn ClientHost, event: &mut ScreenInitPostEvent<'_>
     with_state(|state| {
         state.mounted = mounted;
         state.shown_revision = state.client.revision;
-        state.shown_search = state.client.ui.filter.text.clone();
         state.mounted_epoch = state.epoch;
     });
 }
@@ -2082,7 +2255,6 @@ pub fn on_tick(host: &mut dyn ClientHost) {
         state.relayout();
         state.mounted_epoch != state.epoch
             || state.shown_revision != state.client.revision
-            || state.shown_search != state.client.ui.filter.text
     })
     .unwrap_or(false);
     if stale {
@@ -2417,6 +2589,26 @@ mod tests {
     }
 
     #[test]
+    fn the_detail_pane_is_reachable_at_small_and_standard_widths() {
+        // A 1040x700 window at GUI scale 2 is 520x350 GUI pixels: the detail pane used to
+        // be dropped below 360 px, so clicking a node did nothing.
+        let standard = layout(520.0, 350.0);
+        let (graph, detail) = panes(&standard, true);
+        assert!(detail[2] >= 150.0, "detail is usable at 520: {detail:?}");
+        assert!(graph[2] > 80.0, "graph keeps room at 520: {graph:?}");
+        assert!(graph[2] + 8.0 + detail[2] <= standard.body[2] + 0.01);
+
+        // Below 240 px of body the detail takes over and the graph is hidden, not clipped
+        // to nothing behind an unreachable pane.
+        let narrow = layout(360.0, 300.0);
+        let (graph, detail) = panes(&narrow, true);
+        assert!(detail[2] > 0.0, "detail remains reachable at 360: {detail:?}");
+        assert_eq!(graph[2], 0.0, "the graph yields to the detail pane");
+        assert!((detail[0] - narrow.body[0]).abs() < 0.01);
+        assert!((detail[2] - narrow.body[2]).abs() < 0.01);
+    }
+
+    #[test]
     fn the_layout_fits_small_and_large_screens() {
         for (width, height) in [(640.0, 360.0), (1920.0, 1080.0)] {
             let l = layout(width, height);
@@ -2436,6 +2628,7 @@ mod tests {
                 r.x >= panel.x && r.y >= panel.y && r.x + r.w <= panel.x + panel.w
             };
             for rect in [
+                l.pin,
                 l.search,
                 l.filter,
                 l.fit,
